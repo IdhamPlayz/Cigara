@@ -2,6 +2,7 @@ package com.example
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.Image
@@ -18,10 +19,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Assessment
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PointOfSale
@@ -88,7 +91,7 @@ import com.example.ui.PosScreen
 import com.example.ui.ReportsScreen
 import com.example.ui.SettingsScreen
 import com.example.ui.SubscriptionLockOverlay
-import com.example.ui.SuperAdminScreen
+import com.example.ui.AdminDashboardScreen
 import com.example.ui.ThermalReceiptDialog
 import com.example.ui.signOutCigara
 import com.example.ui.theme.CigaraPosTheme
@@ -115,7 +118,6 @@ const val ROUTE_MENUS = "menus"
 const val ROUTE_REPORTS = "reports"
 const val ROUTE_HISTORY = "history"
 const val ROUTE_SETTINGS = "settings"
-const val ROUTE_SUPER_ADMIN = "super_admin"
 
 private data class NavDestination(
     val route: String,
@@ -175,15 +177,16 @@ private fun CigaraAuthenticatedShell(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val isAdmin = remember(userEmail) { CigaraRepository.isAdminEmail(userEmail) }
 
     val viewModel: PosViewModel = viewModel(
-        key = currentUserId,
+        key = "${currentUserId}_$isAdmin",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val dbId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)
-                PosViewModel(CigaraRepository(db), currentUserId)
+                PosViewModel(CigaraRepository(db), currentUserId, isAdmin)
             }
         }
     )
@@ -212,9 +215,13 @@ private fun CigaraAuthenticatedShell(
     val menusState by viewModel.menusState.collectAsStateWithLifecycle()
     val transactionsState by viewModel.transactionsState.collectAsStateWithLifecycle()
     val expensesState by viewModel.expensesState.collectAsStateWithLifecycle()
-    val vouchersState by viewModel.vouchersState.collectAsStateWithLifecycle()
-    val paymentsState by viewModel.subscriptionPaymentsState.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+
+    val tenantsState by viewModel.tenantsState.collectAsStateWithLifecycle()
+    val selectedTenant by viewModel.selectedTenant.collectAsStateWithLifecycle()
+    val adminSubSummary by viewModel.adminSubscriptionSummary.collectAsStateWithLifecycle()
+    val adminVouchersState by viewModel.adminVouchersState.collectAsStateWithLifecycle()
+    val adminPaymentsState by viewModel.adminPaymentsState.collectAsStateWithLifecycle()
 
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -233,10 +240,9 @@ private fun CigaraAuthenticatedShell(
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val activeReceipt by viewModel.activeReceipt.collectAsStateWithLifecycle()
-    val activeGatewayInvoice by viewModel.activeGatewayInvoice.collectAsStateWithLifecycle()
-    val isSuperAdminUnlocked by viewModel.isSuperAdminUnlocked.collectAsStateWithLifecycle()
 
     var showManualRenewalSheet by remember { mutableStateOf(false) }
+    var showAdminPosPreview by remember { mutableStateOf(false) }
 
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -250,7 +256,7 @@ private fun CigaraAuthenticatedShell(
         }
     }
 
-    if (!subSummary.isReady) {
+    if (!isAdmin && !subSummary.isReady) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -280,6 +286,45 @@ private fun CigaraAuthenticatedShell(
         return
     }
 
+    // Dedicated Admin role landing page (separate from POS Client UI)
+    if (isAdmin && !showAdminPosPreview) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .safeDrawingPadding()
+                    .padding(innerPadding)
+            ) {
+                AdminDashboardScreen(
+                    currentUserId = currentUserId,
+                    adminEmail = userEmail,
+                    tenantsState = tenantsState,
+                    selectedTenant = selectedTenant,
+                    subscriptionSummary = adminSubSummary,
+                    vouchersState = adminVouchersState,
+                    paymentsState = adminPaymentsState,
+                    isBusy = isBusy,
+                    onSelectTenant = viewModel::selectTenant,
+                    onSwitchToPos = { showAdminPosPreview = true },
+                    onSignOut = { signOutCigara(credentialManager, scope) },
+                    onExtendDays = viewModel::adminExtend,
+                    onSetExpiryMs = viewModel::adminSetExpiry,
+                    onToggleLock = viewModel::adminSetLocked,
+                    onGenerateVoucher = viewModel::adminCreateVoucher,
+                    onUpdateBillingConfig = viewModel::adminUpdateBilling
+                )
+            }
+        }
+        return
+    }
+
+    if (isAdmin && showAdminPosPreview) {
+        BackHandler { showAdminPosPreview = false }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val useSideRail = maxWidth >= 680.dp
@@ -288,7 +333,7 @@ private fun CigaraAuthenticatedShell(
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 contentWindowInsets = WindowInsets(0, 0, 0, 0),
                 topBar = {
-                    if (!useSideRail && currentRoute != ROUTE_SUPER_ADMIN) {
+                    if (!useSideRail) {
                         TopAppBar(
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = ForestGreen,
@@ -317,10 +362,28 @@ private fun CigaraAuthenticatedShell(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "Aktif ${subSummary.remainingDays} hari • ${settings.cashierName}",
+                                            text = if (isAdmin) "Mode Kasir Admin • ${settings.cashierName}"
+                                            else "Aktif ${subSummary.remainingDays} hari • ${settings.cashierName}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = RosePinkSoft
                                         )
+                                    }
+                                }
+                            },
+                            actions = {
+                                if (isAdmin) {
+                                    TextButton(
+                                        onClick = { showAdminPosPreview = false },
+                                        colors = ButtonDefaults.textButtonColors(contentColor = RosePink),
+                                        modifier = Modifier.testTag("back_to_admin_panel_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.AdminPanelSettings,
+                                            contentDescription = "Kembali ke Panel Admin",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Admin", fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }
@@ -328,7 +391,7 @@ private fun CigaraAuthenticatedShell(
                     }
                 },
                 bottomBar = {
-                    if (!useSideRail && currentRoute != ROUTE_SUPER_ADMIN) {
+                    if (!useSideRail) {
                         NavigationBar(containerColor = PureWhite) {
                             primaryDestinations.forEach { dest ->
                                 NavigationBarItem(
@@ -404,12 +467,29 @@ private fun CigaraAuthenticatedShell(
                                     modifier = Modifier.testTag("rail_${dest.route}")
                                 )
                             }
+
+                            if (isAdmin) {
+                                Spacer(modifier = Modifier.weight(1f))
+                                NavigationRailItem(
+                                    selected = false,
+                                    onClick = { showAdminPosPreview = false },
+                                    icon = { Icon(Icons.Rounded.AdminPanelSettings, contentDescription = "Panel Admin") },
+                                    label = { Text("Admin") },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        unselectedIconColor = RosePink,
+                                        unselectedTextColor = RosePink
+                                    ),
+                                    modifier = Modifier
+                                        .padding(bottom = 12.dp)
+                                        .testTag("rail_back_to_admin")
+                                )
+                            }
                         }
                     }
 
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        // H-5 Subscription Warning Banner
-                        if (subSummary.isHMinus5Warning && currentRoute != ROUTE_SUPER_ADMIN) {
+                        // H-5 Subscription Warning Banner (Client users only)
+                        if (!isAdmin && subSummary.isHMinus5Warning) {
                             Surface(
                                 color = WarningAmberSoft,
                                 modifier = Modifier
@@ -501,7 +581,10 @@ private fun CigaraAuthenticatedShell(
                             composable(ROUTE_HISTORY) {
                                 HistoryScreen(
                                     transactionsState = transactionsState,
-                                    onReprintReceipt = viewModel::openReceiptPreview
+                                    isBusy = isBusy,
+                                    onReprintReceipt = viewModel::openReceiptPreview,
+                                    onDeleteTransaction = viewModel::deleteTransaction,
+                                    onDeleteTransactionsBulk = viewModel::deleteTransactionsBulk
                                 )
                             }
 
@@ -513,31 +596,9 @@ private fun CigaraAuthenticatedShell(
                                     isBusy = isBusy,
                                     onSaveSettings = viewModel::updateSettings,
                                     onOpenRenewalSheet = { showManualRenewalSheet = true },
-                                    onOpenSuperAdmin = { navController.navigate(ROUTE_SUPER_ADMIN) },
                                     onSignOut = {
                                         signOutCigara(credentialManager, scope)
                                     }
-                                )
-                            }
-
-                            composable(ROUTE_SUPER_ADMIN) {
-                                SuperAdminScreen(
-                                    isUnlocked = isSuperAdminUnlocked,
-                                    subscriptionSummary = subSummary,
-                                    vouchersState = vouchersState,
-                                    paymentsState = paymentsState,
-                                    isBusy = isBusy,
-                                    onVerifyPin = viewModel::verifySuperAdminPin,
-                                    onBack = {
-                                        viewModel.lockSuperAdminSession()
-                                        navController.popBackStack()
-                                    },
-                                    onExtendDays = viewModel::adminExtend,
-                                    onSetExpiryMs = viewModel::adminSetExpiry,
-                                    onToggleLock = viewModel::adminSetLocked,
-                                    onGenerateVoucher = viewModel::adminCreateVoucher,
-                                    onUpdateBillingConfig = viewModel::adminUpdateBilling,
-                                    onUpdatePin = viewModel::adminUpdatePin
                                 )
                             }
                         }
@@ -546,28 +607,24 @@ private fun CigaraAuthenticatedShell(
             }
         }
 
-        // Non-dismissible Full Lock Screen when expired or suspended (unless developer opened /super-admin)
+        // Non-dismissible Full Lock Screen when expired or suspended (Client users only)
         val sub = subSummary.status
-        val shouldShowHardLock = subSummary.isLockedOrExpired && currentRoute != ROUTE_SUPER_ADMIN
+        val shouldShowHardLock = !isAdmin && subSummary.isLockedOrExpired
         if (sub != null && (shouldShowHardLock || showManualRenewalSheet)) {
             SubscriptionLockOverlay(
                 subscription = sub,
                 isDismissible = !shouldShowHardLock && showManualRenewalSheet,
                 isBusy = isBusy,
-                activeInvoice = activeGatewayInvoice,
                 onDismiss = { showManualRenewalSheet = false },
                 onRefreshClock = viewModel::refreshServerClock,
-                onStartGatewayPayment = viewModel::startGatewayPayment,
-                onDismissGatewayInvoice = viewModel::dismissGatewayInvoice,
-                onTriggerWebhook = viewModel::triggerWebhookSettlement,
                 onRedeemVoucher = { code ->
                     viewModel.redeemVoucher(code) {
                         showManualRenewalSheet = false
                     }
                 },
-                onOpenSuperAdmin = {
+                onSignOut = {
                     showManualRenewalSheet = false
-                    navController.navigate(ROUTE_SUPER_ADMIN)
+                    signOutCigara(credentialManager, scope)
                 }
             )
         }

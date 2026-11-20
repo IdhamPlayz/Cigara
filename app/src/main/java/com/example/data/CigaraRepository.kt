@@ -2,7 +2,6 @@ package com.example.data
 
 import android.content.Context
 import android.util.Log
-import com.example.BuildConfig
 import com.example.R
 import com.example.model.CartItem
 import com.example.model.ExpenseRecord
@@ -13,6 +12,7 @@ import com.example.model.PaymentMethod
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
+import com.example.model.TenantProfile
 import com.example.model.TransactionRecord
 import com.example.model.VoucherToken
 import com.google.firebase.Firebase
@@ -27,7 +27,6 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -36,23 +35,22 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
-import okhttp3.Credentials
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 
 class CigaraRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
+    companion object {
+        const val ADMIN_EMAIL = "idhamajja1122@gmail.com"
+
+        fun isAdminEmail(email: String?): Boolean =
+            email?.trim()?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+    }
+
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -61,17 +59,29 @@ class CigaraRepository(
 
     private val syncMutex = Mutex()
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
-
     private fun requireUserId(): String {
         return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Pengguna harus masuk dengan Google terlebih dahulu.")
     }
 
+    private fun requireAdmin() {
+        check(isAdminEmail(auth.currentUser?.email)) {
+            "Akses ditolak: hanya akun Admin ($ADMIN_EMAIL) yang diizinkan."
+        }
+    }
+
     private fun userRoot(uid: String) = db.collection("users").document(uid)
+
+    fun observeAllTenants(): Flow<List<TenantProfile>> = flow {
+        val uid = requireUserId()
+        requireAdmin()
+        val colRef = db.collection("users")
+        emitAll(
+            colRef.orderBy("updatedAt", Query.Direction.DESCENDING).snapshots()
+                .map { snap -> snap.toObjects(TenantProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .catch { error -> handleStreamError(error, OperationType.LIST, colRef.path, uid) }
+        )
+    }
 
     fun observeSubscription(userId: String): Flow<SubscriptionStatus?> = flow {
         val docRef = userRoot(userId).collection("subscription").document("current")
@@ -171,7 +181,6 @@ class CigaraRepository(
                     "receiptFooter" to "Terima kasih telah berkunjung ke Cigara Coffee & Eatery!",
                     "taxEnabled" to true,
                     "taxPercent" to 10L,
-                    "superAdminPin" to "202688",
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -181,7 +190,36 @@ class CigaraRepository(
             }
 
             val freshSettings = settingsRef.get(Source.SERVER).await()
-            val serverNowMs = freshSettings.getTimestamp("updatedAt")?.toDate()?.time
+            val resolvedStoreName = freshSettings.getString("storeName")
+                ?.takeIf { it.isNotBlank() }
+                ?.take(100)
+                ?: "CIGARA - COFFEE AND EATERY"
+            val ownerEmail = auth.currentUser?.email.orEmpty().trim().take(120)
+
+            // Upsert /users/{uid} directory profile so Admin can list and manage stores remotely
+            val tenantRef = userRoot(uid)
+            val tenantSnap = tenantRef.get(Source.SERVER).await()
+            if (!tenantSnap.exists()) {
+                tenantRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "ownerEmail" to ownerEmail,
+                        "storeName" to resolvedStoreName,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                tenantRef.update(
+                    mapOf(
+                        "ownerEmail" to ownerEmail,
+                        "storeName" to resolvedStoreName,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            val serverNowMs = freshSettings.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
                 ?: System.currentTimeMillis()
 
             // 2. Ensure subscription exists with 7-day trial anchored strictly to server time
@@ -212,10 +250,11 @@ class CigaraRepository(
             }
 
             val freshSub = subRef.get(Source.SERVER).await()
-            val authoritativeNowMs = freshSub.getTimestamp("lastServerSyncAt")?.toDate()?.time
+            val authoritativeNowMs = freshSub.getTimestamp("lastServerSyncAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
+                ?: freshSub.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
                 ?: serverNowMs
 
-            // 3. Seed initial demo menu, transactions, expenses, and starter voucher if empty
+            // 3. Seed initial demo menu, transactions, and expenses if empty
             seedInitialDataIfEmpty(uid)
 
             Result.success(authoritativeNowMs)
@@ -243,8 +282,12 @@ class CigaraRepository(
                 )
             ).await()
             val snap = subRef.get(Source.SERVER).await()
-            val serverMs = snap.getTimestamp("lastServerSyncAt")?.toDate()?.time
-                ?: throw IllegalStateException("Gagal memverifikasi waktu server.")
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val serverMs = snap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: snap.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: existingSnap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: existingSnap.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: System.currentTimeMillis()
             Result.success(serverMs)
         } catch (e: CancellationException) {
             throw e
@@ -268,14 +311,32 @@ class CigaraRepository(
                 "receiptFooter" to "Terima kasih telah berkunjung ke Cigara Coffee & Eatery!",
                 "taxEnabled" to true,
                 "taxPercent" to 10L,
-                "superAdminPin" to "202688",
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             settingsRef.set(defaultSettings).await()
         }
         val freshSettings = settingsRef.get(Source.SERVER).await()
-        val serverNowMs = freshSettings.getTimestamp("updatedAt")?.toDate()?.time ?: System.currentTimeMillis()
+        val resolvedStoreName = freshSettings.getString("storeName")
+            ?.takeIf { it.isNotBlank() }
+            ?.take(100)
+            ?: "CIGARA - COFFEE AND EATERY"
+        val ownerEmail = auth.currentUser?.email.orEmpty().trim().take(120)
+        val tenantRef = userRoot(uid)
+        val tenantSnap = tenantRef.get(Source.SERVER).await()
+        if (!tenantSnap.exists()) {
+            tenantRef.set(
+                mapOf(
+                    "userId" to uid,
+                    "ownerEmail" to ownerEmail,
+                    "storeName" to resolvedStoreName,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+        }
+        val serverNowMs = freshSettings.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
+            ?: System.currentTimeMillis()
         val trialExpiry = Timestamp(Date(serverNowMs + 7L * 86_400_000L))
         subRef.set(
             mapOf(
@@ -294,7 +355,12 @@ class CigaraRepository(
         ).await()
         val freshSub = subRef.get(Source.SERVER).await()
         seedInitialDataIfEmpty(uid)
-        return Result.success(freshSub.getTimestamp("lastServerSyncAt")?.toDate()?.time ?: serverNowMs)
+        val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        return Result.success(
+            freshSub.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: freshSub.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: serverNowMs
+        )
     }
 
     private suspend fun seedInitialDataIfEmpty(uid: String) {
@@ -334,20 +400,6 @@ class CigaraRepository(
                 )
             )
         }
-
-        // Seed starter voucher CGR-2026-PRO
-        batch.set(
-            userRoot(uid).collection("vouchers").document("CGR-2026-PRO"),
-            mapOf(
-                "userId" to uid,
-                "code" to "CGR-2026-PRO",
-                "durationDays" to 30L,
-                "used" to false,
-                "usedAtMs" to 0L,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
 
         // Seed initial payment log
         batch.set(
@@ -516,11 +568,12 @@ class CigaraRepository(
                 )
             }
 
+            val isAdmin = isAdminEmail(auth.currentUser?.email)
             db.runTransaction { transaction ->
                 val subSnap = transaction.get(subRef)
                 val locked = subSnap.getBoolean("locked") ?: true
                 val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
-                if (locked || serverMs >= expiredAt) {
+                if (!isAdmin && (locked || serverMs >= expiredAt)) {
                     throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
                 }
 
@@ -669,6 +722,52 @@ class CigaraRepository(
         }
     }
 
+    suspend fun deleteTransaction(userId: String, transactionId: String): Result<Unit> {
+        val cleanId = transactionId.trim()
+        require(cleanId.isNotEmpty() && cleanId.length <= 128 && !cleanId.contains('/')) {
+            "ID transaksi tidak valid."
+        }
+        val docRef = userRoot(userId).collection("transactions").document(cleanId)
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteTransactionsBulk(userId: String, transactionIds: List<String>): Result<Int> {
+        val cleanIds = transactionIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.length <= 128 && !it.contains('/') }
+            .distinct()
+        if (cleanIds.isEmpty()) return Result.success(0)
+
+        val collectionRef = userRoot(userId).collection("transactions")
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            cleanIds.chunked(450).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { txId ->
+                    batch.delete(collectionRef.document(txId))
+                }
+                batch.commit().await()
+            }
+            Result.success(cleanIds.size)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, collectionRef.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun addExpense(
         userId: String,
         title: String,
@@ -732,10 +831,11 @@ class CigaraRepository(
         return try {
             val uid = requireUserId()
             check(uid == userId)
-            require(storeName.trim().isNotEmpty()) { "Nama toko wajib diisi." }
+            val cleanStoreName = storeName.trim().take(100)
+            require(cleanStoreName.isNotEmpty()) { "Nama toko wajib diisi." }
             docRef.update(
                 mapOf(
-                    "storeName" to storeName.trim().take(100),
+                    "storeName" to cleanStoreName,
                     "storeAddress" to storeAddress.trim().take(200),
                     "storePhone" to storePhone.trim().take(40),
                     "cashierName" to cashierName.trim().ifEmpty { "Kasir Utama" }.take(60),
@@ -745,30 +845,10 @@ class CigaraRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun adminUpdateSuperAdminPin(
-        userId: String,
-        newPin: String
-    ): Result<Unit> {
-        val docRef = userRoot(userId).collection("settings").document("store")
-        return try {
-            val uid = requireUserId()
-            check(uid == userId)
-            val cleanPin = newPin.trim()
-            require(cleanPin.length in 4..20) {
-                "Kata sandi / PIN Super Admin harus 4–20 karakter."
-            }
-            docRef.update(
+            userRoot(uid).update(
                 mapOf(
-                    "superAdminPin" to cleanPin,
+                    "storeName" to cleanStoreName,
+                    "ownerEmail" to auth.currentUser?.email.orEmpty().trim().take(120),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -856,178 +936,33 @@ class CigaraRepository(
         }
     }
 
-    data class GatewayInvoiceResult(
-        val paymentDocId: String,
-        val orderId: String,
-        val channelLabel: String,
-        val qrisOrVaContent: String,
-        val amount: Long,
-        val durationDays: Long,
-        val isLiveMidtrans: Boolean
-    )
+    // --- ADMIN OPERATIONS (idhamajja1122@gmail.com) ---
 
-    /**
-     * Initiates a Midtrans/Xendit Sandbox/Live invoice (when MIDTRANS_SERVER_KEY secret is configured)
-     * or creates a Sandbox Invoice in Firestore ready for Webhook settlement testing.
-     */
-    suspend fun createGatewayInvoice(
-        userId: String,
-        packageLabel: String,
-        amount: Long,
-        durationDays: Long,
-        channel: String // "QRIS" or "Virtual Account"
-    ): Result<GatewayInvoiceResult> {
-        val payRef = userRoot(userId).collection("subscription_payments").document()
+    suspend fun adminExtendDays(targetUserId: String, days: Long): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
+        val payRef = userRoot(targetUserId).collection("subscription_payments").document()
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
-            val orderId = "CGR-SUB-${System.currentTimeMillis().toString().takeLast(6)}-${UUID.randomUUID().toString().take(4).uppercase()}"
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
 
-            var qrisOrVaPayload = if (channel == "QRIS") {
-                "00020101021226580014ID.CO.CIGARA.POS0118936005030000089824520458125303360540${amount}5802ID5917CIGARA COFFEE POS6008DENPASAR62200116$orderId"
-            } else {
-                "88008${(1000000000L..9999999999L).random()}"
+            // Probe authoritative server clock directly on target store subscription doc
+            val initialSnap = subRef.get(Source.SERVER).await()
+            if (!initialSnap.exists()) {
+                throw IllegalStateException("Data langganan toko belum tersedia.")
             }
-            var isLiveMidtrans = false
-
-            val midtransKey = BuildConfig.MIDTRANS_SERVER_KEY
-            if (midtransKey.isNotBlank() && !midtransKey.startsWith("MY_")) {
-                withContext(Dispatchers.IO) {
-                    try {
-                        val reqBodyJson = JSONObject().apply {
-                            put("payment_type", if (channel == "QRIS") "qris" else "bank_transfer")
-                            put("transaction_details", JSONObject().apply {
-                                put("order_id", orderId)
-                                put("gross_amount", amount)
-                            })
-                            if (channel != "QRIS") {
-                                put("bank_transfer", JSONObject().apply { put("bank", "bca") })
-                            }
-                        }
-                        val req = Request.Builder()
-                            .url("https://api.sandbox.midtrans.com/v2/charge")
-                            .addHeader("Authorization", Credentials.basic(midtransKey, ""))
-                            .addHeader("Accept", "application/json")
-                            .post(reqBodyJson.toString().toRequestBody("application/json".toMediaType()))
-                            .build()
-                        httpClient.newCall(req).execute().use { resp ->
-                            val bodyStr = resp.body?.string().orEmpty()
-                            if (resp.isSuccessful && bodyStr.isNotBlank()) {
-                                val json = JSONObject(bodyStr)
-                                val qrStr = json.optString("qr_string")
-                                val vaNums = json.optJSONArray("va_numbers")
-                                if (qrStr.isNotBlank()) {
-                                    qrisOrVaPayload = qrStr
-                                    isLiveMidtrans = true
-                                } else if (vaNums != null && vaNums.length() > 0) {
-                                    qrisOrVaPayload = vaNums.getJSONObject(0).optString("va_number", qrisOrVaPayload)
-                                    isLiveMidtrans = true
-                                }
-                            }
-                        }
-                    } catch (netEx: Exception) {
-                        Log.w("Gateway", "Midtrans sandbox fallback to local invoice: ${netEx.message}")
-                    }
-                }
-            }
-
-            payRef.set(
+            subRef.update(
                 mapOf(
-                    "userId" to uid,
-                    "packageLabel" to packageLabel,
-                    "method" to "Otomatis ($channel)",
-                    "amount" to amount,
-                    "durationDays" to durationDays,
-                    "status" to "PENDING",
-                    "referenceCode" to orderId,
-                    "createdAt" to FieldValue.serverTimestamp(),
+                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            val syncedSnap = subRef.get(Source.SERVER).await()
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val serverNowMs = syncedSnap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: syncedSnap.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: System.currentTimeMillis()
 
-            Result.success(
-                GatewayInvoiceResult(
-                    paymentDocId = payRef.id,
-                    orderId = orderId,
-                    channelLabel = channel,
-                    qrisOrVaContent = qrisOrVaPayload,
-                    amount = amount,
-                    durationDays = durationDays,
-                    isLiveMidtrans = isLiveMidtrans
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, payRef.path)
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * Simulates or processes `/api/payment-webhook` settlement: marks PENDING invoice as PAID
-     * and atomically extends subscription `expiredAt` based on authoritative server clock.
-     */
-    suspend fun settleGatewayWebhook(
-        userId: String,
-        paymentDocId: String,
-        packageLabel: String,
-        durationDays: Long
-    ): Result<Unit> {
-        val payRef = userRoot(userId).collection("subscription_payments").document(paymentDocId)
-        val subRef = userRoot(userId).collection("subscription").document("current")
-        return try {
-            val uid = requireUserId()
-            check(uid == userId)
-            val serverNowMs = probeServerTime(uid).getOrThrow()
-
-            db.runTransaction { transaction ->
-                val pSnap = transaction.get(payRef)
-                if (!pSnap.exists()) throw IllegalStateException("Invoice tidak ditemukan.")
-                val status = pSnap.getString("status") ?: ""
-                if (status != "PENDING") throw IllegalStateException("Invoice sudah diproses ($status).")
-
-                val subSnap = transaction.get(subRef)
-                val currentExpMs = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: serverNowMs
-                val baseMs = maxOf(serverNowMs, currentExpMs)
-                val newExpiry = Timestamp(Date(baseMs + durationDays * 86_400_000L))
-
-                transaction.update(
-                    payRef,
-                    mapOf(
-                        "status" to "PAID",
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                transaction.update(
-                    subRef,
-                    mapOf(
-                        "planName" to packageLabel,
-                        "locked" to false,
-                        "expiredAt" to newExpiry,
-                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }.await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, payRef.path)
-            Result.failure(e)
-        }
-    }
-
-    // --- SUPER ADMIN OPERATIONS ---
-
-    suspend fun adminExtendDays(userId: String, days: Long): Result<Unit> {
-        val subRef = userRoot(userId).collection("subscription").document("current")
-        val payRef = userRoot(userId).collection("subscription_payments").document()
-        return try {
-            val uid = requireUserId()
-            check(uid == userId)
-            val serverNowMs = probeServerTime(uid).getOrThrow()
             db.runTransaction { transaction ->
                 val snap = transaction.get(subRef)
                 val currentExpMs = snap.getTimestamp("expiredAt")?.toDate()?.time ?: serverNowMs
@@ -1036,7 +971,7 @@ class CigaraRepository(
                 transaction.update(
                     subRef,
                     mapOf(
-                        "planName" to "Super Admin (+$days Hari)",
+                        "planName" to "Admin (+$days Hari)",
                         "locked" to false,
                         "expiredAt" to newExpiry,
                         "lastServerSyncAt" to FieldValue.serverTimestamp(),
@@ -1046,9 +981,9 @@ class CigaraRepository(
                 transaction.set(
                     payRef,
                     mapOf(
-                        "userId" to uid,
+                        "userId" to targetUserId,
                         "packageLabel" to "Perpanjangan Admin (+$days Hari)",
-                        "method" to "Super Admin Manual",
+                        "method" to "Admin Idham Store",
                         "amount" to 0L,
                         "durationDays" to days,
                         "status" to "PAID",
@@ -1067,11 +1002,12 @@ class CigaraRepository(
         }
     }
 
-    suspend fun adminSetExpiryTimestamp(userId: String, expiryMs: Long): Result<Unit> {
-        val subRef = userRoot(userId).collection("subscription").document("current")
+    suspend fun adminSetExpiryTimestamp(targetUserId: String, expiryMs: Long): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
             subRef.update(
                 mapOf(
                     "planName" to "Atur Tanggal Manual",
@@ -1090,11 +1026,12 @@ class CigaraRepository(
         }
     }
 
-    suspend fun adminToggleLock(userId: String, locked: Boolean): Result<Unit> {
-        val subRef = userRoot(userId).collection("subscription").document("current")
+    suspend fun adminToggleLock(targetUserId: String, locked: Boolean): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
             subRef.update(
                 mapOf(
                     "locked" to locked,
@@ -1111,20 +1048,21 @@ class CigaraRepository(
         }
     }
 
-    suspend fun adminGenerateVoucher(userId: String, customCode: String, durationDays: Long): Result<String> {
+    suspend fun adminGenerateVoucher(targetUserId: String, customCode: String, durationDays: Long): Result<String> {
         val code = customCode.trim().uppercase(Locale.US).ifBlank {
             "CGR-2026-${UUID.randomUUID().toString().take(4).uppercase()}"
         }
-        val docRef = userRoot(userId).collection("vouchers").document(code)
+        val docRef = userRoot(targetUserId).collection("vouchers").document(code)
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
             require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
                 "Kode hanya boleh huruf, angka, dan tanda hubung (-)."
             }
             docRef.set(
                 mapOf(
-                    "userId" to uid,
+                    "userId" to targetUserId,
                     "code" to code,
                     "durationDays" to durationDays.coerceIn(1L, 3650L),
                     "used" to false,
@@ -1143,16 +1081,17 @@ class CigaraRepository(
     }
 
     suspend fun adminUpdateBillingConfig(
-        userId: String,
+        targetUserId: String,
         priceMonthly: Long,
         priceQuarterly: Long,
         adminWhatsapp: String,
         adminBankInfo: String
     ): Result<Unit> {
-        val subRef = userRoot(userId).collection("subscription").document("current")
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
             subRef.update(
                 mapOf(
                     "priceMonthly" to priceMonthly.coerceAtLeast(0L),

@@ -1,5 +1,6 @@
 package com.example.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,18 +19,27 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,12 +63,22 @@ import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SlateDark
 import com.example.ui.theme.SlateMuted
 
+private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
+
 @Composable
 fun HistoryScreen(
     transactionsState: UiState<List<TransactionRecord>>,
-    onReprintReceipt: (TransactionRecord) -> Unit
+    isBusy: Boolean = false,
+    onReprintReceipt: (TransactionRecord) -> Unit,
+    onDeleteTransaction: (String) -> Unit,
+    onDeleteTransactionsBulk: (List<String>) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    var pendingDeleteTx by remember { mutableStateOf<TransactionRecord?>(null) }
+    var showCleanupSheet by remember { mutableStateOf(false) }
+    var pendingBulkConfirm by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
+
+    val allTransactions = (transactionsState as? UiState.Success)?.data.orEmpty()
 
     Column(
         modifier = Modifier
@@ -66,12 +86,51 @@ fun HistoryScreen(
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        Text(
-            text = "Riwayat Transaksi & Cetak Ulang",
-            style = MaterialTheme.typography.headlineSmall,
-            color = ForestGreen
-        )
-        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Riwayat Transaksi",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = ForestGreen
+                )
+                val subtitle = if (allTransactions.isNotEmpty()) {
+                    "${allTransactions.size} struk tersimpan • Cetak ulang atau hapus"
+                } else {
+                    "Cetak ulang & kelola riwayat struk"
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SlateMuted
+                )
+            }
+            if (allTransactions.isNotEmpty()) {
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = { showCleanupSheet = true },
+                    enabled = !isBusy,
+                    border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DangerRed),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("clear_history_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteSweep,
+                        contentDescription = "Bersihkan riwayat transaksi",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Bersihkan")
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
@@ -79,7 +138,9 @@ fun HistoryScreen(
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             singleLine = true,
             shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("history_search_input")
         )
         Spacer(modifier = Modifier.height(12.dp))
 
@@ -102,9 +163,17 @@ fun HistoryScreen(
                 if (filtered.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.AutoMirrored.Rounded.ReceiptLong, contentDescription = null, tint = SlateMuted, modifier = Modifier.size(48.dp))
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ReceiptLong,
+                                contentDescription = null,
+                                tint = SlateMuted,
+                                modifier = Modifier.size(48.dp)
+                            )
                             Spacer(modifier = Modifier.height(8.dp))
-                            Text("Belum ada transaksi", color = SlateMuted)
+                            Text(
+                                text = if (query.isBlank()) "Belum ada transaksi" else "Tidak ada transaksi yang cocok",
+                                color = SlateMuted
+                            )
                         }
                     }
                 } else {
@@ -116,7 +185,7 @@ fun HistoryScreen(
                             Card(
                                 shape = RoundedCornerShape(16.dp),
                                 colors = CardDefaults.cardColors(containerColor = PureWhite),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline)
+                                border = BorderStroke(1.dp, BorderOutline)
                             ) {
                                 Column(
                                     modifier = Modifier.padding(14.dp),
@@ -127,7 +196,7 @@ fun HistoryScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = tx.receiptNumber,
                                                 style = MaterialTheme.typography.titleMedium,
@@ -141,6 +210,7 @@ fun HistoryScreen(
                                                 color = SlateMuted
                                             )
                                         }
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         Surface(
                                             color = ForestGreenSoft,
                                             shape = RoundedCornerShape(10.dp)
@@ -163,7 +233,7 @@ fun HistoryScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             val typeText = if (tx.orderType == OrderType.DINE_IN.label && tx.tableNumber.isNotBlank()) {
                                                 "${tx.orderType} (${tx.tableNumber})"
                                             } else tx.orderType
@@ -177,14 +247,38 @@ fun HistoryScreen(
                                             )
                                         }
 
-                                        OutlinedButton(
-                                            onClick = { onReprintReceipt(tx) },
-                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen),
-                                            modifier = Modifier.testTag("reprint_button_${tx.id}")
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Cetak Ulang")
+                                            OutlinedButton(
+                                                onClick = { onReprintReceipt(tx) },
+                                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreen),
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("reprint_button_${tx.id}")
+                                            ) {
+                                                Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text("Cetak Ulang")
+                                            }
+
+                                            IconButton(
+                                                onClick = { pendingDeleteTx = tx },
+                                                enabled = !isBusy,
+                                                colors = IconButtonDefaults.iconButtonColors(
+                                                    containerColor = DangerRed.copy(alpha = 0.08f),
+                                                    contentColor = DangerRed
+                                                ),
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("delete_tx_${tx.id}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.DeleteOutline,
+                                                    contentDescription = "Hapus transaksi ${tx.receiptNumber}"
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -193,6 +287,216 @@ fun HistoryScreen(
                     }
                 }
             }
+        }
+    }
+
+    pendingDeleteTx?.let { tx ->
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) pendingDeleteTx = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = DangerRed
+                )
+            },
+            title = { Text("Hapus Riwayat Transaksi?") },
+            text = {
+                Text(
+                    "Struk ${tx.receiptNumber} (${Formatters.rupiah(tx.totalAmount)}) akan dihapus permanen. " +
+                        "Transaksi yang dihapus juga tidak lagi dihitung dalam Laporan Keuangan."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTransaction(tx.id)
+                        pendingDeleteTx = null
+                    },
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = PureWhite),
+                    modifier = Modifier.testTag("confirm_delete_tx_button")
+                ) {
+                    Text("Hapus")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteTx = null },
+                    enabled = !isBusy
+                ) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    if (showCleanupSheet) {
+        val nowMs = remember(allTransactions) { System.currentTimeMillis() }
+        val olderThan30Ids = remember(allTransactions, nowMs) {
+            val cutoff = nowMs - 30L * MILLIS_PER_DAY
+            allTransactions.filter { (it.createdAt?.toDate()?.time ?: nowMs) < cutoff }.map { it.id }
+        }
+        val olderThan7Ids = remember(allTransactions, nowMs) {
+            val cutoff = nowMs - 7L * MILLIS_PER_DAY
+            allTransactions.filter { (it.createdAt?.toDate()?.time ?: nowMs) < cutoff }.map { it.id }
+        }
+        val allIds = remember(allTransactions) { allTransactions.map { it.id } }
+
+        AlertDialog(
+            onDismissRequest = {
+                if (!isBusy) {
+                    showCleanupSheet = false
+                    pendingBulkConfirm = null
+                }
+            },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteSweep,
+                    contentDescription = null,
+                    tint = DangerRed
+                )
+            },
+            title = {
+                Text(
+                    text = if (pendingBulkConfirm == null) "Bersihkan Riwayat Transaksi" else "Konfirmasi Hapus Massal"
+                )
+            },
+            text = {
+                val activeConfirm = pendingBulkConfirm
+                if (activeConfirm == null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Pilih rentang riwayat yang ingin dihapus agar daftar tetap ringkas. " +
+                                "Catatan: transaksi yang dihapus juga akan hilang dari Laporan Keuangan.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateMuted
+                        )
+                        CleanupOptionRow(
+                            title = "Lebih dari 30 hari",
+                            count = olderThan30Ids.size,
+                            isDanger = false,
+                            enabled = olderThan30Ids.isNotEmpty() && !isBusy,
+                            tag = "cleanup_30d_button",
+                            onClick = {
+                                pendingBulkConfirm = "lebih dari 30 hari" to olderThan30Ids
+                            }
+                        )
+                        CleanupOptionRow(
+                            title = "Lebih dari 7 hari",
+                            count = olderThan7Ids.size,
+                            isDanger = false,
+                            enabled = olderThan7Ids.isNotEmpty() && !isBusy,
+                            tag = "cleanup_7d_button",
+                            onClick = {
+                                pendingBulkConfirm = "lebih dari 7 hari" to olderThan7Ids
+                            }
+                        )
+                        CleanupOptionRow(
+                            title = "Semua riwayat transaksi",
+                            count = allIds.size,
+                            isDanger = true,
+                            enabled = allIds.isNotEmpty() && !isBusy,
+                            tag = "cleanup_all_button",
+                            onClick = {
+                                pendingBulkConfirm = "semua" to allIds
+                            }
+                        )
+                    }
+                } else {
+                    Text(
+                        "Yakin ingin menghapus ${activeConfirm.second.size} riwayat transaksi (${activeConfirm.first})? " +
+                            "Tindakan ini permanen dan menghapus data tersebut dari Laporan Keuangan."
+                    )
+                }
+            },
+            confirmButton = {
+                val activeConfirm = pendingBulkConfirm
+                if (activeConfirm != null) {
+                    Button(
+                        onClick = {
+                            onDeleteTransactionsBulk(activeConfirm.second)
+                            pendingBulkConfirm = null
+                            showCleanupSheet = false
+                        },
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = PureWhite),
+                        modifier = Modifier.testTag("confirm_bulk_delete_button")
+                    ) {
+                        Text("Ya, Hapus (${activeConfirm.second.size})")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (pendingBulkConfirm != null) {
+                            pendingBulkConfirm = null
+                        } else {
+                            showCleanupSheet = false
+                        }
+                    },
+                    enabled = !isBusy
+                ) {
+                    Text(if (pendingBulkConfirm != null) "Kembali" else "Tutup")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CleanupOptionRow(
+    title: String,
+    count: Int,
+    isDanger: Boolean,
+    enabled: Boolean,
+    tag: String,
+    onClick: () -> Unit
+) {
+    val accent = if (isDanger) DangerRed else SlateDark
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = RoundedCornerShape(12.dp),
+        color = when {
+            !enabled -> SlateMuted.copy(alpha = 0.08f)
+            isDanger -> DangerRed.copy(alpha = 0.08f)
+            else -> PureWhite
+        },
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                !enabled -> BorderOutline.copy(alpha = 0.5f)
+                isDanger -> DangerRed.copy(alpha = 0.45f)
+                else -> BorderOutline
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .testTag(tag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) accent else SlateMuted
+            )
+            Text(
+                text = "$count struk",
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = JetBrainsMonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                color = if (enabled) accent else SlateMuted
+            )
         }
     }
 }

@@ -65,6 +65,17 @@ enum class ReportPeriod(val label: String) {
 
 @Keep
 @IgnoreExtraProperties
+data class TenantProfile(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val ownerEmail: String = "",
+    val storeName: String = "CIGARA - COFFEE AND EATERY",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
 data class SubscriptionStatus(
     @DocumentId val id: String = "current",
     val userId: String = "",
@@ -92,7 +103,6 @@ data class StoreSettings(
     val receiptFooter: String = "Terima kasih atas kunjungan Anda! Sampai jumpa kembali.",
     val taxEnabled: Boolean = true,
     val taxPercent: Long = 10L,
-    val superAdminPin: String = "202688",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

@@ -19,17 +19,21 @@ import com.example.model.ReportPeriod
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
+import com.example.model.TenantProfile
 import com.example.model.TransactionRecord
 import com.example.model.UiState
 import com.example.model.VoucherToken
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -56,9 +60,11 @@ data class SubscriptionUiSummary(
     val isHMinus5Warning: Boolean = false
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PosViewModel(
     private val repository: CigaraRepository,
-    val currentUserId: String
+    val currentUserId: String,
+    val isAdminAccount: Boolean
 ) : ViewModel() {
 
     private companion object {
@@ -95,12 +101,6 @@ class PosViewModel(
     val expensesState: StateFlow<UiState<List<ExpenseRecord>>> =
         FlowErrorState(repository.observeExpenses(currentUserId), "pengeluaran")
 
-    val vouchersState: StateFlow<UiState<List<VoucherToken>>> =
-        FlowErrorState(repository.observeVouchers(currentUserId), "voucher")
-
-    val subscriptionPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> =
-        FlowErrorState(repository.observeSubscriptionPayments(currentUserId), "riwayat pembayaran")
-
     val settingsState: StateFlow<StoreSettings> = repository.observeSettings(currentUserId)
         .map { it ?: StoreSettings(userId = currentUserId) }
         .catch { error ->
@@ -129,28 +129,104 @@ class PosViewModel(
     private val _serverNowMs = MutableStateFlow<Long?>(null)
     val subscriptionSummary: StateFlow<SubscriptionUiSummary> =
         combine(rawSubscription, _serverNowMs) { sub, serverMs ->
-            if (sub == null || serverMs == null) {
-                SubscriptionUiSummary(isReady = false)
-            } else {
-                val expMs = sub.expiredAt?.toDate()?.time ?: 0L
-                val diffMs = expMs - serverMs
-                val daysLeft = if (diffMs > 0L) ceil(diffMs / 86_400_000.0).toLong() else 0L
-                val lockedOrExpired = sub.locked || serverMs >= expMs
-                val warningH5 = !lockedOrExpired && daysLeft in 1L..5L
-                SubscriptionUiSummary(
-                    isReady = true,
-                    status = sub,
-                    serverNowMs = serverMs,
-                    remainingDays = daysLeft,
-                    isLockedOrExpired = lockedOrExpired,
-                    isHMinus5Warning = warningH5
-                )
-            }
+            buildSummary(sub, serverMs)
         }.stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
             initialValue = SubscriptionUiSummary(isReady = false)
         )
+
+    // --- Admin Multi-Tenant Management Streams ---
+
+    val tenantsState: StateFlow<UiState<List<TenantProfile>>> = if (isAdminAccount) {
+        FlowErrorState(repository.observeAllTenants(), "daftar toko")
+    } else {
+        MutableStateFlow<UiState<List<TenantProfile>>>(UiState.Success(emptyList())).asStateFlow()
+    }
+
+    private val _selectedTenantId = MutableStateFlow<String?>(null)
+
+    val selectedTenant: StateFlow<TenantProfile?> = combine(
+        tenantsState,
+        _selectedTenantId
+    ) { tenantsUi, chosenId ->
+        val list = (tenantsUi as? UiState.Success)?.data ?: emptyList()
+        list.firstOrNull { it.userId == chosenId }
+            ?: list.firstOrNull { it.userId != currentUserId }
+            ?: list.firstOrNull()
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = null
+    )
+
+    private val adminTargetUidFlow = selectedTenant.map { it?.userId ?: "" }
+
+    private val rawAdminSubscription = if (isAdminAccount) {
+        adminTargetUidFlow.flatMapLatest { targetUid ->
+            if (targetUid.isBlank()) flowOf(null)
+            else repository.observeSubscription(targetUid).catch { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Error observing admin target subscription", error)
+                emit(null)
+            }
+        }
+    } else {
+        flowOf(null)
+    }
+
+    val adminSubscriptionSummary: StateFlow<SubscriptionUiSummary> =
+        combine(rawAdminSubscription, _serverNowMs) { sub, serverMs ->
+            buildSummary(sub, serverMs)
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = SubscriptionUiSummary(isReady = false)
+        )
+
+    val adminVouchersState: StateFlow<UiState<List<VoucherToken>>> = if (isAdminAccount) {
+        FlowErrorState(
+            adminTargetUidFlow.flatMapLatest { targetUid ->
+                if (targetUid.isBlank()) flowOf(emptyList())
+                else repository.observeVouchers(targetUid)
+            },
+            "voucher toko"
+        )
+    } else {
+        MutableStateFlow<UiState<List<VoucherToken>>>(UiState.Success(emptyList())).asStateFlow()
+    }
+
+    val adminPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> = if (isAdminAccount) {
+        FlowErrorState(
+            adminTargetUidFlow.flatMapLatest { targetUid ->
+                if (targetUid.isBlank()) flowOf(emptyList())
+                else repository.observeSubscriptionPayments(targetUid)
+            },
+            "riwayat pembayaran"
+        )
+    } else {
+        MutableStateFlow<UiState<List<SubscriptionPayment>>>(UiState.Success(emptyList())).asStateFlow()
+    }
+
+    private fun buildSummary(sub: SubscriptionStatus?, serverMs: Long?): SubscriptionUiSummary {
+        return if (sub == null || serverMs == null) {
+            SubscriptionUiSummary(isReady = false)
+        } else {
+            val expMs = sub.expiredAt?.toDate()?.time ?: 0L
+            val diffMs = expMs - serverMs
+            val daysLeft = if (diffMs > 0L) ceil(diffMs / 86_400_000.0).toLong() else 0L
+            val lockedOrExpired = sub.locked || serverMs >= expMs
+            val warningH5 = !lockedOrExpired && daysLeft in 1L..5L
+            SubscriptionUiSummary(
+                isReady = true,
+                status = sub,
+                serverNowMs = serverMs,
+                remainingDays = daysLeft,
+                isLockedOrExpired = lockedOrExpired,
+                isHMinus5Warning = warningH5
+            )
+        }
+    }
 
     // Catalog filters
     private val _selectedCategory = MutableStateFlow(MenuCategory.ALL)
@@ -313,12 +389,6 @@ class PosViewModel(
 
     private val _activeReceipt = MutableStateFlow<TransactionRecord?>(null)
     val activeReceipt: StateFlow<TransactionRecord?> = _activeReceipt.asStateFlow()
-
-    private val _activeGatewayInvoice = MutableStateFlow<CigaraRepository.GatewayInvoiceResult?>(null)
-    val activeGatewayInvoice: StateFlow<CigaraRepository.GatewayInvoiceResult?> = _activeGatewayInvoice.asStateFlow()
-
-    private val _isSuperAdminUnlocked = MutableStateFlow(false)
-    val isSuperAdminUnlocked: StateFlow<Boolean> = _isSuperAdminUnlocked.asStateFlow()
 
     init {
         initializeAndSyncServerClock()
@@ -537,6 +607,31 @@ class PosViewModel(
         }
     }
 
+    fun deleteTransaction(transactionId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.deleteTransaction(currentUserId, transactionId)
+                .onSuccess { _statusMessage.value = "Riwayat transaksi dihapus." }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal menghapus riwayat transaksi." }
+            _isBusy.value = false
+        }
+    }
+
+    fun deleteTransactionsBulk(transactionIds: List<String>) {
+        if (transactionIds.isEmpty()) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.deleteTransactionsBulk(currentUserId, transactionIds)
+                .onSuccess { deletedCount ->
+                    _statusMessage.value = "$deletedCount riwayat transaksi berhasil dihapus."
+                }
+                .onFailure {
+                    _statusMessage.value = it.localizedMessage ?: "Gagal membersihkan riwayat transaksi."
+                }
+            _isBusy.value = false
+        }
+    }
+
     fun setReportPeriod(period: ReportPeriod) {
         _reportPeriod.value = period
     }
@@ -575,7 +670,7 @@ class PosViewModel(
         }
     }
 
-    // --- SUBSCRIPTION & PAYMENT GATEWAY ---
+    // --- SUBSCRIPTION VOUCHER REDEMPTION ---
 
     fun redeemVoucher(code: String, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
@@ -593,63 +688,26 @@ class PosViewModel(
         }
     }
 
-    fun startGatewayPayment(packageLabel: String, amount: Long, durationDays: Long, channel: String) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            repository.createGatewayInvoice(currentUserId, packageLabel, amount, durationDays, channel)
-                .onSuccess { invoice ->
-                    _activeGatewayInvoice.value = invoice
-                }
-                .onFailure {
-                    _statusMessage.value = it.localizedMessage ?: "Gagal membuat tagihan pembayaran."
-                }
-            _isBusy.value = false
+    // --- ADMIN SAAS MANAGEMENT ---
+
+    fun selectTenant(userId: String) {
+        _selectedTenantId.value = userId
+    }
+
+    private fun resolveTargetUserId(): String? {
+        val target = selectedTenant.value?.userId
+        if (target.isNullOrBlank()) {
+            _statusMessage.value = "Belum ada toko klien yang dipilih."
+            return null
         }
-    }
-
-    fun dismissGatewayInvoice() {
-        _activeGatewayInvoice.value = null
-    }
-
-    fun triggerWebhookSettlement(invoice: CigaraRepository.GatewayInvoiceResult) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            repository.settleGatewayWebhook(
-                userId = currentUserId,
-                paymentDocId = invoice.paymentDocId,
-                packageLabel = invoice.packageLabelForWebhook(),
-                durationDays = invoice.durationDays
-            ).onSuccess {
-                _activeGatewayInvoice.value = null
-                _statusMessage.value = "Pembayaran diterima! Paket aktif +${invoice.durationDays} hari."
-                refreshServerClock()
-            }.onFailure {
-                _statusMessage.value = it.localizedMessage ?: "Verifikasi webhook gagal."
-            }
-            _isBusy.value = false
-        }
-    }
-
-    private fun CigaraRepository.GatewayInvoiceResult.packageLabelForWebhook(): String =
-        if (durationDays >= 90L) "Paket 3 Bulan (Gateway)" else "Paket 1 Bulan (Gateway)"
-
-    // --- SUPER ADMIN ---
-
-    fun verifySuperAdminPin(pin: String): Boolean {
-        val valid = pin.trim() == settingsState.value.superAdminPin
-        if (valid) _isSuperAdminUnlocked.value = true
-        else _statusMessage.value = "PIN Super Admin salah."
-        return valid
-    }
-
-    fun lockSuperAdminSession() {
-        _isSuperAdminUnlocked.value = false
+        return target
     }
 
     fun adminExtend(days: Long) {
+        val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminExtendDays(currentUserId, days)
+            repository.adminExtendDays(targetUid, days)
                 .onSuccess {
                     _statusMessage.value = "Masa aktif ditambah +$days hari."
                     refreshServerClock()
@@ -660,9 +718,10 @@ class PosViewModel(
     }
 
     fun adminSetExpiry(expiryMs: Long) {
+        val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminSetExpiryTimestamp(currentUserId, expiryMs)
+            repository.adminSetExpiryTimestamp(targetUid, expiryMs)
                 .onSuccess {
                     _statusMessage.value = "Tanggal jatuh tempo diperbarui."
                     refreshServerClock()
@@ -673,9 +732,10 @@ class PosViewModel(
     }
 
     fun adminSetLocked(locked: Boolean) {
+        val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminToggleLock(currentUserId, locked)
+            repository.adminToggleLock(targetUid, locked)
                 .onSuccess {
                     _statusMessage.value = if (locked) "Akses kasir dikunci paksa (Suspended)." else "Akses kasir dibuka kembali."
                     refreshServerClock()
@@ -686,9 +746,10 @@ class PosViewModel(
     }
 
     fun adminCreateVoucher(customCode: String, durationDays: Long) {
+        val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminGenerateVoucher(currentUserId, customCode, durationDays)
+            repository.adminGenerateVoucher(targetUid, customCode, durationDays)
                 .onSuccess { code ->
                     _statusMessage.value = "Kode token '$code' (+$durationDays hari) dibuat!"
                 }
@@ -698,26 +759,12 @@ class PosViewModel(
     }
 
     fun adminUpdateBilling(priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) {
+        val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminUpdateBillingConfig(currentUserId, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+            repository.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
                 .onSuccess { _statusMessage.value = "Konfigurasi harga & WA Admin diperbarui." }
                 .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui konfigurasi." }
-            _isBusy.value = false
-        }
-    }
-
-    fun adminUpdatePin(newPin: String, onSuccess: () -> Unit = {}) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            repository.adminUpdateSuperAdminPin(currentUserId, newPin)
-                .onSuccess {
-                    _statusMessage.value = "Kata sandi / PIN Super Admin berhasil diperbarui."
-                    onSuccess()
-                }
-                .onFailure {
-                    _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui kata sandi Super Admin."
-                }
             _isBusy.value = false
         }
     }

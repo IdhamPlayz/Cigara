@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,21 +26,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
-import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,16 +58,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.data.CigaraRepository
 import com.example.model.Formatters
 import com.example.model.SubscriptionStatus
 import com.example.ui.theme.BorderOutline
@@ -86,7 +81,6 @@ import com.example.ui.theme.RosePinkSoft
 import com.example.ui.theme.SlateDark
 import com.example.ui.theme.SlateMuted
 import com.example.ui.theme.SoftSurface
-import com.example.util.QrisMatrixBox
 import java.net.URLEncoder
 
 @Composable
@@ -94,23 +88,18 @@ fun SubscriptionLockOverlay(
     subscription: SubscriptionStatus,
     isDismissible: Boolean,
     isBusy: Boolean,
-    activeInvoice: CigaraRepository.GatewayInvoiceResult?,
     onDismiss: () -> Unit,
     onRefreshClock: () -> Unit,
-    onStartGatewayPayment: (packageLabel: String, amount: Long, durationDays: Long, channel: String) -> Unit,
-    onDismissGatewayInvoice: () -> Unit,
-    onTriggerWebhook: (CigaraRepository.GatewayInvoiceResult) -> Unit,
     onRedeemVoucher: (String) -> Unit,
-    onOpenSuperAdmin: () -> Unit
+    onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
     var selectedPkg by remember { mutableIntStateOf(1) } // 1 = 1 bulan, 3 = 3 bulan
-    var selectedChannel by remember { mutableStateOf("QRIS") }
     var voucherCode by remember { mutableStateOf("") }
+    var showZoomedQris by remember { mutableStateOf(false) }
 
     val pkgLabel = if (selectedPkg == 3) "Paket 3 Bulan (+90 Hari)" else "Paket 1 Bulan (+30 Hari)"
     val pkgAmount = if (selectedPkg == 3) subscription.priceQuarterly else subscription.priceMonthly
-    val pkgDays = if (selectedPkg == 3) 90L else 30L
 
     Box(
         modifier = Modifier
@@ -246,7 +235,7 @@ fun SubscriptionLockOverlay(
                     )
                 }
 
-                // Method 1: Automated Payment Gateway
+                // Method 1: QRIS IDHAM STORE - SOFTWARE
                 Surface(
                     color = SoftSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -254,57 +243,100 @@ fun SubscriptionLockOverlay(
                 ) {
                     Column(
                         modifier = Modifier.padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = "1. Pembayaran Otomatis (Midtrans / Xendit)",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ForestGreen
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf("QRIS", "Virtual Account").forEach { ch ->
-                                FilterChip(
-                                    selected = selectedChannel == ch,
-                                    onClick = { selectedChannel = ch },
-                                    label = { Text(ch) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = ForestGreen,
-                                        selectedLabelColor = PureWhite
-                                    )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = ForestGreen)
+                                Text(
+                                    text = "1. Bayar via QRIS Resmi",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ForestGreen
+                                )
+                            }
+                            Surface(
+                                color = RosePinkSoft,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = Formatters.rupiah(pkgAmount),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = SlateDark,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
                         }
-                        Button(
-                            onClick = {
-                                onStartGatewayPayment(pkgLabel, pkgAmount, pkgDays, selectedChannel)
-                            },
-                            enabled = !isBusy,
+
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = PureWhite,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(50.dp)
-                                .testTag("pay_gateway_button"),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = RosePink,
-                                contentColor = SlateDark
-                            )
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { showZoomedQris = true }
+                                .testTag("qris_idham_card")
                         ) {
-                            Icon(Icons.Rounded.QrCode2, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Bayar Otomatis ($selectedChannel)",
-                                fontWeight = FontWeight.Bold
-                            )
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.qris_idham_store),
+                                    contentDescription = "QRIS IDHAM STORE - SOFTWARE",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .widthIn(max = 260.dp)
+                                        .aspectRatio(0.71f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ZoomIn,
+                                        contentDescription = null,
+                                        tint = ForestGreen,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "Ketuk gambar untuk memperbesar QRIS",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ForestGreen,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
+
+                        Text(
+                            text = "Scan QRIS IDHAM STORE - SOFTWARE di atas dengan nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel), lalu kirim bukti transfer via WhatsApp untuk mendapatkan kode aktivasi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateMuted,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
 
                 HorizontalDivider(color = BorderOutline)
 
-                // Method 2: Manual Transfer, WhatsApp & Voucher Code
+                // Method 2: Bank Transfer, WhatsApp & Voucher Code
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "2. Aktivasi Manual / Kode Voucher",
+                        text = "2. Transfer Bank & Aktivasi Kode Voucher",
                         style = MaterialTheme.typography.titleSmall,
                         color = ForestGreen
                     )
@@ -314,7 +346,7 @@ fun SubscriptionLockOverlay(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
-                            Text("Rekening Transfer Admin:", style = MaterialTheme.typography.labelSmall, color = SlateMuted)
+                            Text("Alternatif Rekening Transfer Admin:", style = MaterialTheme.typography.labelSmall, color = SlateMuted)
                             Text(
                                 text = subscription.adminBankInfo,
                                 style = MaterialTheme.typography.titleSmall,
@@ -325,10 +357,10 @@ fun SubscriptionLockOverlay(
                         }
                     }
 
-                    OutlinedButton(
+                    Button(
                         onClick = {
                             val waNum = subscription.adminWhatsapp.filter { it.isDigit() }
-                            val msg = "Halo Admin Cigara POS, saya ingin konfirmasi pembayaran perpanjangan $pkgLabel (${Formatters.rupiah(pkgAmount)}). Mohon kirimkan kode aktivasi."
+                            val msg = "Halo Admin Cigara POS, saya sudah transfer via QRIS/Bank untuk perpanjangan $pkgLabel (${Formatters.rupiah(pkgAmount)}). Mohon kirimkan kode aktivasi."
                             val url = "https://wa.me/$waNum?text=${URLEncoder.encode(msg, "UTF-8")}"
                             runCatching {
                                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -340,11 +372,15 @@ fun SubscriptionLockOverlay(
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("whatsapp_confirm_button"),
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RosePink,
+                            contentColor = SlateDark
+                        )
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null, tint = ForestGreen)
+                        Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Konfirmasi Pembayaran via WhatsApp", color = ForestGreen, fontWeight = FontWeight.SemiBold)
+                        Text("Kirim Bukti Bayar via WhatsApp", fontWeight = FontWeight.Bold)
                     }
 
                     Row(
@@ -380,33 +416,42 @@ fun SubscriptionLockOverlay(
                     }
                 }
 
-                // Discreet Developer Super Admin button
+                // Discreet account switch / sign-out button
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center
                 ) {
                     TextButton(
-                        onClick = onOpenSuperAdmin,
-                        modifier = Modifier.testTag("lock_screen_super_admin_button")
+                        onClick = onSignOut,
+                        modifier = Modifier.testTag("lock_screen_sign_out_button")
                     ) {
-                        Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(16.dp), tint = SlateMuted)
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = SlateMuted
+                        )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Panel Super Admin (/super-admin)", style = MaterialTheme.typography.labelMedium, color = SlateMuted)
+                        Text(
+                            text = "Keluar / Ganti Akun Google",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SlateMuted
+                        )
                     }
                 }
             }
         }
     }
 
-    // Payment Gateway Popup (QRIS / Virtual Account + Webhook Verification)
-    activeInvoice?.let { invoice ->
-        val clipboard = LocalClipboardManager.current
+    if (showZoomedQris) {
         AlertDialog(
-            onDismissRequest = onDismissGatewayInvoice,
+            onDismissRequest = { showZoomedQris = false },
             title = {
                 Text(
-                    text = "Pembayaran ${invoice.channelLabel}",
-                    color = ForestGreen
+                    text = "QRIS IDHAM STORE - SOFTWARE",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForestGreen,
+                    fontWeight = FontWeight.Bold
                 )
             },
             text = {
@@ -416,93 +461,27 @@ fun SubscriptionLockOverlay(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = Formatters.rupiah(invoice.amount),
-                        style = MaterialTheme.typography.headlineSmall,
+                        text = "$pkgLabel • ${Formatters.rupiah(pkgAmount)}",
+                        style = MaterialTheme.typography.titleSmall,
                         fontFamily = JetBrainsMonoFontFamily,
-                        color = ForestGreen,
+                        color = ForestGreenDark,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = "Order ID: ${invoice.orderId}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = SlateMuted
+                    Image(
+                        painter = painterResource(id = R.drawable.qris_idham_store),
+                        contentDescription = "QRIS IDHAM STORE - SOFTWARE (Diperbesar)",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(0.71f)
+                            .clip(RoundedCornerShape(14.dp))
                     )
-
-                    if (invoice.channelLabel == "QRIS") {
-                        QrisMatrixBox(payload = invoice.qrisOrVaContent, size = 180.dp)
-                        Text(
-                            text = "Scan QRIS menggunakan aplikasi e-Wallet atau Mobile Banking Anda.",
-                            style = MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center,
-                            color = SlateMuted
-                        )
-                    } else {
-                        Surface(
-                            color = ForestGreenSoft,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column {
-                                    Text("Nomor Virtual Account", style = MaterialTheme.typography.labelSmall, color = SlateMuted)
-                                    Text(
-                                        text = invoice.qrisOrVaContent,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        color = ForestGreenDark,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                IconButton(onClick = {
-                                    clipboard.setText(AnnotatedString(invoice.qrisOrVaContent))
-                                    Toast.makeText(context, "Nomor VA disalin.", Toast.LENGTH_SHORT).show()
-                                }) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Salin VA")
-                                }
-                            }
-                        }
-                    }
-
-                    Surface(
-                        color = RosePinkSoft,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = if (invoice.isLiveMidtrans) {
-                                "Terhubung ke Midtrans Sandbox. Setelah transfer, konfirmasi webhook."
-                            } else {
-                                "Mode Sandbox Gateway: Tekan tombol di bawah untuk memicu verifikasi /api/payment-webhook (status: settlement/paid)."
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SlateDark,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = { onTriggerWebhook(invoice) },
-                    enabled = !isBusy,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = RosePink,
-                        contentColor = SlateDark
-                    ),
-                    modifier = Modifier.testTag("simulate_webhook_paid_button")
-                ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Verifikasi Lunas (Webhook)", fontWeight = FontWeight.Bold)
+                TextButton(onClick = { showZoomedQris = false }) {
+                    Text("Tutup")
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissGatewayInvoice) { Text("Tutup") }
             }
         )
     }

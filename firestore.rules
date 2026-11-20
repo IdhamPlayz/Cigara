@@ -26,6 +26,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email == 'idhamajja1122@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isValidTenantProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.ownerEmail is string && data.ownerEmail.size() <= 120 &&
+             data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100;
+    }
+
     function isValidSubscription(data, userId) {
       return data.userId is string && data.userId == userId &&
              data.planName is string && data.planName.size() >= 1 && data.planName.size() <= 80 &&
@@ -47,7 +59,7 @@ service cloud.firestore {
              data.receiptFooter is string && data.receiptFooter.size() <= 250 &&
              data.taxEnabled is bool &&
              data.taxPercent is int && data.taxPercent >= 0 && data.taxPercent <= 50 &&
-             data.superAdminPin is string && data.superAdminPin.size() >= 4 && data.superAdminPin.size() <= 20;
+             (!('superAdminPin' in data) || (data.superAdminPin is string && data.superAdminPin.size() >= 4 && data.superAdminPin.size() <= 20));
     }
 
     function isValidMenuItem(data, userId) {
@@ -113,43 +125,65 @@ service cloud.firestore {
              get(subPath).data.expiredAt > request.time;
     }
 
+    match /users/{userId} {
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId);
+      allow list: if isAdmin();
+      allow create: if (isOwner(userId) || isAdmin()) &&
+                       isValidId(userId) &&
+                       isValidTenantProfile(incoming(), userId) &&
+                       incoming().keys().hasAll(['userId', 'ownerEmail', 'storeName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'ownerEmail', 'storeName', 'createdAt', 'updatedAt']) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      allow update: if (isOwner(userId) || isAdmin()) &&
+                       isValidId(userId) &&
+                       isValidTenantProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'updatedAt']);
+      allow delete: if false;
+    }
+
     match /users/{userId}/subscription/{subId} {
-      allow get: if isOwner(userId) && isValidId(subId);
-      allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(subId);
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if (isOwner(userId) || isAdmin()) &&
                        isValidId(subId) &&
                        isValidSubscription(incoming(), userId) &&
                        incoming().keys().hasAll(['userId', 'planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'priceMonthly', 'priceQuarterly', 'adminWhatsapp', 'adminBankInfo', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'priceMonthly', 'priceQuarterly', 'adminWhatsapp', 'adminBankInfo', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
-                       incoming().expiredAt <= request.time + duration.value(8, 'd');
-      allow update: if isOwner(userId) &&
+                       (isAdmin() || incoming().expiredAt <= request.time + duration.value(8, 'd'));
+      allow update: if (isOwner(userId) || isAdmin()) &&
                        isValidId(subId) &&
                        isValidSubscription(incoming(), userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        (
-                         // Probe server timestamp only
-                         incoming().diff(existing()).affectedKeys().hasOnly(['lastServerSyncAt', 'updatedAt']) ||
-                         // Renewal, voucher redemption, or Super Admin update
-                         incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'priceMonthly', 'priceQuarterly', 'adminWhatsapp', 'adminBankInfo', 'updatedAt'])
+                         // Admin remote license, pricing, or suspend control
+                         (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'priceMonthly', 'priceQuarterly', 'adminWhatsapp', 'adminBankInfo', 'updatedAt'])) ||
+                         // Store owner server-timestamp probe
+                         (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['lastServerSyncAt', 'updatedAt'])) ||
+                         // Store owner voucher redemption
+                         (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'updatedAt']))
                        );
       allow delete: if false;
     }
 
     match /users/{userId}/settings/{settingId} {
-      allow get: if isOwner(userId) && isValidId(settingId);
-      allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(settingId);
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if (isOwner(userId) || isAdmin()) &&
                        isValidId(settingId) &&
                        isValidStoreSettings(incoming(), userId) &&
-                       incoming().keys().hasAll(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasAll(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
-      allow update: if isOwner(userId) &&
+      allow update: if (isOwner(userId) || isAdmin()) &&
                        isValidId(settingId) &&
                        isValidStoreSettings(incoming(), userId) &&
                        incoming().userId == existing().userId &&
@@ -185,7 +219,7 @@ service cloud.firestore {
       allow create: if isOwner(userId) &&
                        isValidId(transactionId) &&
                        isValidTransaction(incoming(), userId) &&
-                       isSubscriptionActiveOnServer(userId) &&
+                       (isSubscriptionActiveOnServer(userId) || isAdmin()) &&
                        incoming().keys().hasAll(['userId', 'receiptNumber', 'cashierName', 'orderType', 'tableNumber', 'paymentMethod', 'items', 'subtotal', 'discountAmount', 'discountLabel', 'taxAmount', 'totalAmount', 'totalCost', 'cashReceived', 'changeAmount', 'createdAt']) &&
                        incoming().keys().hasOnly(['userId', 'receiptNumber', 'cashierName', 'orderType', 'tableNumber', 'paymentMethod', 'items', 'subtotal', 'discountAmount', 'discountLabel', 'taxAmount', 'totalAmount', 'totalCost', 'cashReceived', 'changeAmount', 'createdAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time;
@@ -214,9 +248,9 @@ service cloud.firestore {
     }
 
     match /users/{userId}/vouchers/{voucherCode} {
-      allow get: if isOwner(userId) && isValidId(voucherCode);
-      allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(voucherCode);
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if isAdmin() &&
                        isValidId(voucherCode) &&
                        isValidVoucher(incoming(), userId) &&
                        incoming().used == false &&
@@ -224,7 +258,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['userId', 'code', 'durationDays', 'used', 'usedAtMs', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
-      allow update: if isOwner(userId) &&
+      allow update: if (isOwner(userId) || isAdmin()) &&
                        isValidId(voucherCode) &&
                        isValidVoucher(incoming(), userId) &&
                        existing().used == false &&
@@ -235,20 +269,20 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['used', 'usedAtMs', 'updatedAt']);
-      allow delete: if isOwner(userId) && isValidId(voucherCode);
+      allow delete: if isAdmin() && isValidId(voucherCode);
     }
 
     match /users/{userId}/subscription_payments/{paymentId} {
-      allow get: if isOwner(userId) && isValidId(paymentId);
-      allow list: if isOwner(userId);
-      allow create: if isOwner(userId) &&
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(paymentId);
+      allow list: if isOwner(userId) || isAdmin();
+      allow create: if (isOwner(userId) || isAdmin()) &&
                        isValidId(paymentId) &&
                        isValidSubscriptionPayment(incoming(), userId) &&
                        incoming().keys().hasAll(['userId', 'packageLabel', 'method', 'amount', 'durationDays', 'status', 'referenceCode', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'packageLabel', 'method', 'amount', 'durationDays', 'status', 'referenceCode', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
-      allow update: if isOwner(userId) &&
+      allow update: if (isOwner(userId) || isAdmin()) &&
                        isValidId(paymentId) &&
                        isValidSubscriptionPayment(incoming(), userId) &&
                        existing().status == 'PENDING' &&

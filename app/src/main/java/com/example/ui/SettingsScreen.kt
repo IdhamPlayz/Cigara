@@ -16,7 +16,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CardMembership
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material3.Button
@@ -70,7 +69,6 @@ fun SettingsScreen(
         taxPercent: Long
     ) -> Unit,
     onOpenRenewalSheet: () -> Unit,
-    onOpenSuperAdmin: () -> Unit,
     onSignOut: () -> Unit
 ) {
     var storeName by remember(settings.storeName) { mutableStateOf(settings.storeName) }
@@ -105,7 +103,7 @@ fun SettingsScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Rounded.CardMembership, contentDescription = null, tint = ForestGreen)
-                        Text("Status Langganan SaaS", style = MaterialTheme.typography.titleMedium, color = ForestGreenDark)
+                        Text("Status Langganan", style = MaterialTheme.typography.titleMedium, color = ForestGreenDark)
                     }
                     Text(
                         text = "${sub?.planName ?: "-"} • Sisa ${subscriptionSummary.remainingDays} hari",
@@ -118,22 +116,14 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = SlateMuted
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = onOpenRenewalSheet,
-                            colors = ButtonDefaults.buttonColors(containerColor = RosePink, contentColor = SlateDark),
-                            modifier = Modifier.testTag("open_renewal_button")
-                        ) {
-                            Text("Perpanjang Paket", fontWeight = FontWeight.Bold)
-                        }
-                        OutlinedButton(
-                            onClick = onOpenSuperAdmin,
-                            modifier = Modifier.testTag("settings_super_admin_button")
-                        ) {
-                            Icon(Icons.Rounded.AdminPanelSettings, contentDescription = null)
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Super Admin")
-                        }
+                    Button(
+                        onClick = onOpenRenewalSheet,
+                        colors = ButtonDefaults.buttonColors(containerColor = RosePink, contentColor = SlateDark),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("open_renewal_button")
+                    ) {
+                        Text("Perpanjang Paket", fontWeight = FontWeight.Bold)
                     }
                 }
             }

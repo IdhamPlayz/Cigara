@@ -8,6 +8,8 @@ const fs = require("node:fs");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
+const ADMIN_UID = "admin_idham";
+const ADMIN_EMAIL = "idhamajja1122@gmail.com";
 const ALICE_UID = "alice_store_1";
 const BOB_UID = "bob_store_2";
 
@@ -39,6 +41,26 @@ beforeEach(async () => {
     await testEnv.clearFirestore();
   }
 });
+
+function adminFirestore() {
+  return testEnv
+    .authenticatedContext(ADMIN_UID, {
+      email: ADMIN_EMAIL,
+      email_verified: true,
+    })
+    .firestore();
+}
+
+function buildTenantProfile(uid, email, storeName = "Cigara Coffee and Eatery") {
+  const now = Date.now();
+  return {
+    userId: uid,
+    ownerEmail: email,
+    storeName,
+    createdAt: new Date(now - 2000),
+    updatedAt: new Date(now - 1000),
+  };
+}
 
 function buildSubscriptionPayload(uid, expiredOffsetMs, locked = false) {
   const now = Date.now();
@@ -107,6 +129,8 @@ function buildTransactionPayload(uid) {
 
 test("Unauthenticated users are completely denied across all collections", async () => {
   const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("users").get());
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("menus").get());
   await assertFails(
     unauthDb.collection("users").doc(ALICE_UID).collection("menus").doc("m1").set(buildMenuPayload(ALICE_UID))
@@ -116,14 +140,26 @@ test("Unauthenticated users are completely denied across all collections", async
   );
 });
 
-test("Cross-user isolation prevents Bob from reading or writing Alice's store data", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+test("Cross-user isolation prevents Bob from listing /users or accessing Alice's store data", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@example.com",
+    email_verified: true,
+  }).firestore();
 
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(buildTenantProfile(ALICE_UID, "alice@example.com"))
+  );
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("menus").doc("m1").set(buildMenuPayload(ALICE_UID))
   );
 
+  // Regular users cannot list all tenant profiles
+  await assertFails(bobDb.collection("users").orderBy("updatedAt", "desc").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("menus").get());
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("menus").doc("m1").get());
   await assertFails(
@@ -134,8 +170,68 @@ test("Cross-user isolation prevents Bob from reading or writing Alice's store da
   );
 });
 
-test("Subscription creation bounds trial duration and rejects client clock spoofing", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+test("Email spoofing with unverified admin email is rejected; verified Admin can manage clients remotely", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const spoofedAdminDb = testEnv.authenticatedContext("spoof_uid", {
+    email: ADMIN_EMAIL,
+    email_verified: false,
+  }).firestore();
+  const realAdminDb = adminFirestore();
+
+  const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(buildTenantProfile(ALICE_UID, "alice@example.com"))
+  );
+  await assertSucceeds(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("subscription")
+      .doc("current")
+      .set(buildSubscriptionPayload(ALICE_UID, sevenDaysMs, false))
+  );
+
+  // Unverified admin email spoof must be denied
+  await assertFails(spoofedAdminDb.collection("users").orderBy("updatedAt", "desc").get());
+  await assertFails(
+    spoofedAdminDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").update({
+      locked: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Verified Admin can list all stores and inspect/update Alice's subscription remotely
+  await assertSucceeds(realAdminDb.collection("users").orderBy("updatedAt", "desc").get());
+  await assertSucceeds(
+    realAdminDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").get()
+  );
+  await assertSucceeds(
+    realAdminDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("subscription")
+      .doc("current")
+      .update({
+        planName: "Admin (+30 Hari)",
+        locked: false,
+        expiredAt: new Date(Date.now() + thirtyDaysMs),
+        priceMonthly: 175000,
+        lastServerSyncAt: new Date(Date.now() - 500),
+        updatedAt: new Date(Date.now() - 500),
+      })
+  );
+});
+
+test("Subscription creation bounds trial duration and clients cannot alter admin pricing fields", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
   const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
   const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
 
@@ -157,6 +253,19 @@ test("Subscription creation bounds trial duration and rejects client clock spoof
       .collection("subscription")
       .doc("current")
       .set(buildSubscriptionPayload(ALICE_UID, sevenDaysMs, false))
+  );
+
+  // Client cannot alter priceMonthly or adminWhatsapp directly
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("subscription")
+      .doc("current")
+      .update({
+        priceMonthly: 0,
+        updatedAt: new Date(Date.now() - 500),
+      })
   );
 
   // Valid probeServerTime update succeeds
@@ -186,8 +295,12 @@ test("Subscription creation bounds trial duration and rejects client clock spoof
   );
 });
 
-test("Transactions are allowed only when server subscription is active and unlocked", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+test("Transactions are allowed only when server subscription is active and unlocked (or Admin)", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const realAdminDb = adminFirestore();
   const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
 
   // Active subscription
@@ -210,9 +323,9 @@ test("Transactions are allowed only when server subscription is active and unloc
       .set(buildTransactionPayload(ALICE_UID))
   );
 
-  // Suspend subscription
+  // Admin suspends Alice's subscription
   await assertSucceeds(
-    aliceDb
+    realAdminDb
       .collection("users")
       .doc(ALICE_UID)
       .collection("subscription")
@@ -235,7 +348,7 @@ test("Transactions are allowed only when server subscription is active and unloc
 
   // Unlock but expire in the past
   await assertSucceeds(
-    aliceDb
+    realAdminDb
       .collection("users")
       .doc(ALICE_UID)
       .collection("subscription")
@@ -258,8 +371,69 @@ test("Transactions are allowed only when server subscription is active and unloc
   );
 });
 
-test("Menu CRUD, Expense CRUD, and single-use Voucher redemption enforce strict schema", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+test("Only Admin can mint vouchers; Store owners can redeem unused vouchers once", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const realAdminDb = adminFirestore();
+  const now = Date.now();
+
+  // Client self-minting a voucher MUST be rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("FREE-HACK").set({
+      userId: ALICE_UID,
+      code: "FREE-HACK",
+      durationDays: 365,
+      used: false,
+      usedAtMs: 0,
+      createdAt: new Date(now - 2000),
+      updatedAt: new Date(now - 1000),
+    })
+  );
+
+  // Admin creates voucher for Alice
+  await assertSucceeds(
+    realAdminDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").set({
+      userId: ALICE_UID,
+      code: "CGR-2026-PRO",
+      durationDays: 30,
+      used: false,
+      usedAtMs: 0,
+      createdAt: new Date(now - 2000),
+      updatedAt: new Date(now - 1000),
+    })
+  );
+
+  // Alice redeems single-use voucher
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").update({
+      used: true,
+      usedAtMs: now,
+      updatedAt: new Date(now - 500),
+    })
+  );
+
+  // Re-using an already used voucher must fail
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").update({
+      used: true,
+      usedAtMs: now + 1000,
+      updatedAt: new Date(now - 300),
+    })
+  );
+
+  // Regular user cannot delete vouchers
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").delete()
+  );
+});
+
+test("Menu CRUD, Expense CRUD, and StoreSettings (without superAdminPin) obey schema rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
   const now = Date.now();
 
   // Reject ghost 'id' field on menu create (matches @DocumentId)
@@ -283,7 +457,7 @@ test("Menu CRUD, Expense CRUD, and single-use Voucher redemption enforce strict 
     })
   );
 
-  // Expense create & update
+  // Expense create
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("expenses").doc("exp_1").set({
       userId: ALICE_UID,
@@ -296,42 +470,8 @@ test("Menu CRUD, Expense CRUD, and single-use Voucher redemption enforce strict 
     })
   );
 
-  // Voucher create & single-use redemption
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").set({
-      userId: ALICE_UID,
-      code: "CGR-2026-PRO",
-      durationDays: 30,
-      used: false,
-      usedAtMs: 0,
-      createdAt: new Date(now - 2000),
-      updatedAt: new Date(now - 1000),
-    })
-  );
-
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").update({
-      used: true,
-      usedAtMs: now,
-      updatedAt: new Date(now - 500),
-    })
-  );
-
-  // Re-using an already used voucher must fail
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("vouchers").doc("CGR-2026-PRO").update({
-      used: true,
-      usedAtMs: now + 1000,
-      updatedAt: new Date(now - 300),
-    })
-  );
-});
-
-test("Store settings update without PIN and dedicated Super Admin PIN update both obey schema rules", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const now = Date.now();
+  // StoreSettings create without superAdminPin succeeds
   const settingsRef = aliceDb.collection("users").doc(ALICE_UID).collection("settings").doc("store");
-
   await assertSucceeds(
     settingsRef.set({
       userId: ALICE_UID,
@@ -342,34 +482,16 @@ test("Store settings update without PIN and dedicated Super Admin PIN update bot
       receiptFooter: "Terima kasih",
       taxEnabled: true,
       taxPercent: 10,
-      superAdminPin: "202688",
       createdAt: new Date(now - 2000),
       updatedAt: new Date(now - 1000),
     })
   );
 
-  // Store settings save without touching superAdminPin succeeds
   await assertSucceeds(
     settingsRef.update({
       storeName: "Cigara Coffee Lounge",
       taxPercent: 11,
       updatedAt: new Date(now - 500),
-    })
-  );
-
-  // Dedicated Super Admin password/PIN update succeeds for 4-20 chars
-  await assertSucceeds(
-    settingsRef.update({
-      superAdminPin: "CigaraAdmin#99",
-      updatedAt: new Date(now - 300),
-    })
-  );
-
-  // Too-short PIN (< 4 chars) must fail
-  await assertFails(
-    settingsRef.update({
-      superAdminPin: "123",
-      updatedAt: new Date(now - 100),
     })
   );
 });

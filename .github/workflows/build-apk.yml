@@ -46,7 +46,7 @@ jobs:
           XENDIT_PUBLIC_KEY: ${{ secrets.XENDIT_PUBLIC_KEY }}
           PAYMENT_WEBHOOK_URL: ${{ secrets.PAYMENT_WEBHOOK_URL }}
         run: |
-          cp .env.example .env
+          [ -f .env.example ] && cp .env.example .env || touch .env
           for var in MIDTRANS_SERVER_KEY MIDTRANS_MERCHANT_ID XENDIT_PUBLIC_KEY PAYMENT_WEBHOOK_URL; do
             val="${!var}"
             if [ -n "$val" ]; then
@@ -101,11 +101,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          BUILD_TIME="$(TZ=Asia/Jakarta date '+%d-%m-%Y %H:%M WIB')"
+          TITLE="Cigara POS v1.1 - APK Terbaru (${GITHUB_SHA::7})"
+          NOTES="Build otomatis terbaru pada ${BUILD_TIME} dari commit ${GITHUB_SHA::7} (${GITHUB_REF_NAME})."
           if gh release view latest >/dev/null 2>&1; then
             gh release upload latest Cigara-POS.apk --clobber
-            gh release edit latest --notes "Build otomatis terbaru dari commit ${GITHUB_SHA::7} (${GITHUB_REF_NAME})."
+            gh release edit latest --title "$TITLE" --notes "$NOTES"
           else
             gh release create latest Cigara-POS.apk \
-              --title "Cigara POS - APK Terbaru" \
-              --notes "Build otomatis terbaru dari commit ${GITHUB_SHA::7} (${GITHUB_REF_NAME})."
+              --title "$TITLE" \
+              --notes "$NOTES"
           fi
