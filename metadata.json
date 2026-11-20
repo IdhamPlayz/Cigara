@@ -1,0 +1,6 @@
+{
+  "name": "Cigara POS",
+  "description": "Aplikasi kasir (Point of Sale) dan sistem manajemen langganan SaaS untuk Cigara Coffee and Eatery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,161 @@
+{
+  "entities": {
+    "Subscription": {
+      "title": "Subscription",
+      "description": "SaaS subscription status and server-synced clock validation for Cigara POS.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Authenticated owner UID." },
+        "planName": { "type": "string", "description": "Active subscription plan label." },
+        "locked": { "type": "boolean", "description": "Forced lock/suspend flag." },
+        "expiredAt": { "type": "string", "format": "date-time", "description": "Server-authoritative expiration timestamp." },
+        "lastServerSyncAt": { "type": "string", "format": "date-time", "description": "Latest FieldValue.serverTimestamp() probe." },
+        "priceMonthly": { "type": "integer", "description": "1-month renewal price in IDR." },
+        "priceQuarterly": { "type": "integer", "description": "3-month renewal price in IDR." },
+        "adminWhatsapp": { "type": "string", "description": "Admin WhatsApp number for manual confirmation." },
+        "adminBankInfo": { "type": "string", "description": "Bank transfer details displayed on lock screen." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
+      },
+      "required": ["userId", "planName", "locked", "expiredAt", "lastServerSyncAt", "priceMonthly", "priceQuarterly", "adminWhatsapp", "adminBankInfo", "createdAt", "updatedAt"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Store profile, tax/PB1 settings, thermal receipt copy, and Super Admin PIN.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "storeName": { "type": "string" },
+        "storeAddress": { "type": "string" },
+        "storePhone": { "type": "string" },
+        "cashierName": { "type": "string" },
+        "receiptFooter": { "type": "string" },
+        "taxEnabled": { "type": "boolean" },
+        "taxPercent": { "type": "integer" },
+        "superAdminPin": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "storeName", "storeAddress", "storePhone", "cashierName", "receiptFooter", "taxEnabled", "taxPercent", "superAdminPin", "createdAt", "updatedAt"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "POS menu item with HPP cost price, selling price, category, and stock.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "category": { "type": "string", "enum": ["Kopi", "Non-Kopi", "Makanan Berat", "Camilan"] },
+        "costPrice": { "type": "integer" },
+        "sellingPrice": { "type": "integer" },
+        "stock": { "type": "integer" },
+        "imageUri": { "type": "string" },
+        "available": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "category", "costPrice", "sellingPrice", "stock", "imageUri", "available", "createdAt", "updatedAt"]
+    },
+    "TransactionRecord": {
+      "title": "TransactionRecord",
+      "description": "Completed POS order transaction with line items, tax, discount, and HPP.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "receiptNumber": { "type": "string" },
+        "cashierName": { "type": "string" },
+        "orderType": { "type": "string", "enum": ["Dine-In", "Takeaway"] },
+        "tableNumber": { "type": "string" },
+        "paymentMethod": { "type": "string", "enum": ["Tunai", "QRIS", "Transfer/Debit"] },
+        "items": { "type": "array" },
+        "subtotal": { "type": "integer" },
+        "discountAmount": { "type": "integer" },
+        "discountLabel": { "type": "string" },
+        "taxAmount": { "type": "integer" },
+        "totalAmount": { "type": "integer" },
+        "totalCost": { "type": "integer" },
+        "cashReceived": { "type": "integer" },
+        "changeAmount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "receiptNumber", "cashierName", "orderType", "tableNumber", "paymentMethod", "items", "subtotal", "discountAmount", "discountLabel", "taxAmount", "totalAmount", "totalCost", "cashReceived", "changeAmount", "createdAt"]
+    },
+    "ExpenseRecord": {
+      "title": "ExpenseRecord",
+      "description": "Daily operational expense deducted from net profit.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "amount": { "type": "integer" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "category", "amount", "notes", "createdAt", "updatedAt"]
+    },
+    "VoucherToken": {
+      "title": "VoucherToken",
+      "description": "Single-use subscription activation token generated by Super Admin.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "code": { "type": "string" },
+        "durationDays": { "type": "integer" },
+        "used": { "type": "boolean" },
+        "usedAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "code", "durationDays", "used", "usedAtMs", "createdAt", "updatedAt"]
+    },
+    "SubscriptionPayment": {
+      "title": "SubscriptionPayment",
+      "description": "History of automated gateway, voucher, and manual admin renewals.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "packageLabel": { "type": "string" },
+        "method": { "type": "string" },
+        "amount": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PAID", "PENDING"] },
+        "referenceCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "packageLabel", "method", "amount", "durationDays", "status", "referenceCode", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/subscription/{subId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "User's authoritative SaaS subscription status document."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "User's store configuration and receipt customization."
+    },
+    "/users/{userId}/menus/{menuId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Menu items catalog and stock inventory."
+    },
+    "/users/{userId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/TransactionRecord" },
+      "description": "Completed POS sales transactions."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ExpenseRecord" },
+      "description": "Operational expenses for net profit reporting."
+    },
+    "/users/{userId}/vouchers/{voucherCode}": {
+      "schema": { "$ref": "#/entities/VoucherToken" },
+      "description": "Single-use activation codes."
+    },
+    "/users/{userId}/subscription_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/SubscriptionPayment" },
+      "description": "Subscription renewal payment history and pending gateway invoices."
+    }
+  }
+}

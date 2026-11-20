@@ -1,0 +1,768 @@
+package com.example.viewmodel
+
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.CigaraRepository
+import com.example.model.BestSellerEntry
+import com.example.model.CartItem
+import com.example.model.DailyChartPoint
+import com.example.model.DiscountMode
+import com.example.model.ExpenseRecord
+import com.example.model.FinancialSummary
+import com.example.model.Formatters
+import com.example.model.MenuCategory
+import com.example.model.MenuItem
+import com.example.model.OrderType
+import com.example.model.PaymentMethod
+import com.example.model.ReportPeriod
+import com.example.model.StoreSettings
+import com.example.model.SubscriptionPayment
+import com.example.model.SubscriptionStatus
+import com.example.model.TransactionRecord
+import com.example.model.UiState
+import com.example.model.VoucherToken
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.Calendar
+import java.util.Date
+import kotlin.math.ceil
+
+data class CartTotals(
+    val subtotal: Long = 0L,
+    val discountAmount: Long = 0L,
+    val discountLabel: String = "",
+    val taxAmount: Long = 0L,
+    val totalAmount: Long = 0L,
+    val itemCount: Int = 0
+)
+
+data class SubscriptionUiSummary(
+    val isReady: Boolean = false,
+    val status: SubscriptionStatus? = null,
+    val serverNowMs: Long = 0L,
+    val remainingDays: Long = 0L,
+    val isLockedOrExpired: Boolean = false,
+    val isHMinus5Warning: Boolean = false
+)
+
+class PosViewModel(
+    private val repository: CigaraRepository,
+    val currentUserId: String
+) : ViewModel() {
+
+    private companion object {
+        const val TAG = "PosViewModel"
+        const val STOP_TIMEOUT_MS = 5000L
+    }
+
+    private fun <T> FlowErrorState(
+        flow: kotlinx.coroutines.flow.Flow<T>,
+        label: String
+    ): StateFlow<UiState<T>> = flow
+        .map<T, UiState<T>> { UiState.Success(it) }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing $label", rootError)
+            emit(UiState.Error(rootError.localizedMessage ?: "Gagal memuat $label"))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
+
+    val menusState: StateFlow<UiState<List<MenuItem>>> =
+        FlowErrorState(repository.observeMenus(currentUserId), "menu")
+
+    val transactionsState: StateFlow<UiState<List<TransactionRecord>>> =
+        FlowErrorState(repository.observeTransactions(currentUserId), "transaksi")
+
+    val expensesState: StateFlow<UiState<List<ExpenseRecord>>> =
+        FlowErrorState(repository.observeExpenses(currentUserId), "pengeluaran")
+
+    val vouchersState: StateFlow<UiState<List<VoucherToken>>> =
+        FlowErrorState(repository.observeVouchers(currentUserId), "voucher")
+
+    val subscriptionPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> =
+        FlowErrorState(repository.observeSubscriptionPayments(currentUserId), "riwayat pembayaran")
+
+    val settingsState: StateFlow<StoreSettings> = repository.observeSettings(currentUserId)
+        .map { it ?: StoreSettings(userId = currentUserId) }
+        .catch { error ->
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing settings", error)
+            emit(StoreSettings(userId = currentUserId))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = StoreSettings(userId = currentUserId)
+        )
+
+    private val rawSubscription: StateFlow<SubscriptionStatus?> = repository.observeSubscription(currentUserId)
+        .catch { error ->
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error observing subscription", error)
+            emit(null)
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = null
+        )
+
+    private val _serverNowMs = MutableStateFlow<Long?>(null)
+    val subscriptionSummary: StateFlow<SubscriptionUiSummary> =
+        combine(rawSubscription, _serverNowMs) { sub, serverMs ->
+            if (sub == null || serverMs == null) {
+                SubscriptionUiSummary(isReady = false)
+            } else {
+                val expMs = sub.expiredAt?.toDate()?.time ?: 0L
+                val diffMs = expMs - serverMs
+                val daysLeft = if (diffMs > 0L) ceil(diffMs / 86_400_000.0).toLong() else 0L
+                val lockedOrExpired = sub.locked || serverMs >= expMs
+                val warningH5 = !lockedOrExpired && daysLeft in 1L..5L
+                SubscriptionUiSummary(
+                    isReady = true,
+                    status = sub,
+                    serverNowMs = serverMs,
+                    remainingDays = daysLeft,
+                    isLockedOrExpired = lockedOrExpired,
+                    isHMinus5Warning = warningH5
+                )
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = SubscriptionUiSummary(isReady = false)
+        )
+
+    // Catalog filters
+    private val _selectedCategory = MutableStateFlow(MenuCategory.ALL)
+    val selectedCategory: StateFlow<MenuCategory> = _selectedCategory.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    // Cart state
+    private val _cartItems = MutableStateFlow<List<CartItem>>(emptyList())
+    val cartItems: StateFlow<List<CartItem>> = _cartItems.asStateFlow()
+
+    private val _orderType = MutableStateFlow(OrderType.DINE_IN)
+    val orderType: StateFlow<OrderType> = _orderType.asStateFlow()
+
+    private val _tableNumber = MutableStateFlow("Meja 01")
+    val tableNumber: StateFlow<String> = _tableNumber.asStateFlow()
+
+    private val _discountMode = MutableStateFlow(DiscountMode.PERCENT)
+    val discountMode: StateFlow<DiscountMode> = _discountMode.asStateFlow()
+
+    private val _discountInput = MutableStateFlow("")
+    val discountInput: StateFlow<String> = _discountInput.asStateFlow()
+
+    val cartTotals: StateFlow<CartTotals> = combine(
+        _cartItems,
+        _discountMode,
+        _discountInput,
+        settingsState
+    ) { items, discMode, discRaw, settings ->
+        val subtotal = items.sumOf { it.menu.sellingPrice * it.quantity.toLong() }
+        val rawNum = discRaw.filter { it.isDigit() }.toLongOrNull() ?: 0L
+        val (discountAmt, discountLabel) = when {
+            subtotal <= 0L || rawNum <= 0L -> 0L to ""
+            discMode == DiscountMode.PERCENT -> {
+                val pct = rawNum.coerceIn(0L, 100L)
+                (subtotal * pct / 100L) to "${pct}%"
+            }
+            else -> {
+                val amt = rawNum.coerceIn(0L, subtotal)
+                amt to Formatters.rupiah(amt)
+            }
+        }
+        val afterDiscount = (subtotal - discountAmt).coerceAtLeast(0L)
+        val taxAmt = if (settings.taxEnabled && settings.taxPercent > 0L) {
+            afterDiscount * settings.taxPercent / 100L
+        } else 0L
+        val total = afterDiscount + taxAmt
+        CartTotals(
+            subtotal = subtotal,
+            discountAmount = discountAmt,
+            discountLabel = discountLabel,
+            taxAmount = taxAmt,
+            totalAmount = total,
+            itemCount = items.sumOf { it.quantity }
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = CartTotals()
+    )
+
+    // Reports filter
+    private val _reportPeriod = MutableStateFlow(ReportPeriod.THIS_MONTH)
+    val reportPeriod: StateFlow<ReportPeriod> = _reportPeriod.asStateFlow()
+
+    private val _customDateRange = MutableStateFlow<Pair<Long, Long>?>(null)
+    val customDateRange: StateFlow<Pair<Long, Long>?> = _customDateRange.asStateFlow()
+
+    val filteredTransactions: StateFlow<List<TransactionRecord>> = combine(
+        transactionsState,
+        _reportPeriod,
+        _customDateRange,
+        _serverNowMs
+    ) { txUi, period, customRange, serverMs ->
+        val list = (txUi as? UiState.Success)?.data ?: emptyList()
+        val nowMs = serverMs ?: System.currentTimeMillis()
+        val (startMs, endMs) = computePeriodBounds(period, customRange, nowMs)
+        list.filter { tx ->
+            val t = tx.createdAt?.toDate()?.time ?: nowMs
+            t in startMs..endMs
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = emptyList()
+    )
+
+    val filteredExpenses: StateFlow<List<ExpenseRecord>> = combine(
+        expensesState,
+        _reportPeriod,
+        _customDateRange,
+        _serverNowMs
+    ) { expUi, period, customRange, serverMs ->
+        val list = (expUi as? UiState.Success)?.data ?: emptyList()
+        val nowMs = serverMs ?: System.currentTimeMillis()
+        val (startMs, endMs) = computePeriodBounds(period, customRange, nowMs)
+        list.filter { exp ->
+            val t = exp.createdAt?.toDate()?.time ?: nowMs
+            t in startMs..endMs
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = emptyList()
+    )
+
+    val financialSummary: StateFlow<FinancialSummary> = combine(
+        filteredTransactions,
+        filteredExpenses
+    ) { txs, exps ->
+        val grossRevenue = txs.sumOf { it.totalAmount }
+        val totalHpp = txs.sumOf { it.totalCost }
+        val totalExpenses = exps.sumOf { it.amount }
+        val netProfit = grossRevenue - totalHpp - totalExpenses
+
+        val bestMap = mutableMapOf<String, Pair<Long, Long>>()
+        txs.forEach { tx ->
+            tx.items.forEach { line ->
+                val cur = bestMap[line.name] ?: (0L to 0L)
+                bestMap[line.name] = (cur.first + line.quantity) to (cur.second + (line.unitPrice * line.quantity))
+            }
+        }
+        val bestSellers = bestMap.entries
+            .map { BestSellerEntry(it.key, it.value.first, it.value.second) }
+            .sortedByDescending { it.quantitySold }
+            .take(5)
+
+        val dayBuckets = linkedMapOf<String, Pair<Long, Long>>()
+        txs.sortedBy { it.createdAt?.toDate()?.time ?: 0L }.forEach { tx ->
+            val label = Formatters.shortDay(tx.createdAt?.toDate() ?: Date())
+            val prev = dayBuckets[label] ?: (0L to 0L)
+            dayBuckets[label] = (prev.first + tx.totalAmount) to (prev.second + (tx.totalAmount - tx.totalCost))
+        }
+        val dailySeries = dayBuckets.entries.map {
+            DailyChartPoint(it.key, it.value.first, it.value.second)
+        }.takeLast(7)
+
+        FinancialSummary(
+            grossRevenue = grossRevenue,
+            totalHpp = totalHpp,
+            totalExpenses = totalExpenses,
+            netProfit = netProfit,
+            transactionCount = txs.size,
+            bestSellers = bestSellers,
+            dailySeries = dailySeries
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = FinancialSummary()
+    )
+
+    // Transient UI events & modals
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _activeReceipt = MutableStateFlow<TransactionRecord?>(null)
+    val activeReceipt: StateFlow<TransactionRecord?> = _activeReceipt.asStateFlow()
+
+    private val _activeGatewayInvoice = MutableStateFlow<CigaraRepository.GatewayInvoiceResult?>(null)
+    val activeGatewayInvoice: StateFlow<CigaraRepository.GatewayInvoiceResult?> = _activeGatewayInvoice.asStateFlow()
+
+    private val _isSuperAdminUnlocked = MutableStateFlow(false)
+    val isSuperAdminUnlocked: StateFlow<Boolean> = _isSuperAdminUnlocked.asStateFlow()
+
+    init {
+        initializeAndSyncServerClock()
+    }
+
+    fun initializeAndSyncServerClock() {
+        viewModelScope.launch {
+            repository.syncServerTimeAndInitializeStore(currentUserId)
+                .onSuccess { serverMs -> _serverNowMs.value = serverMs }
+                .onFailure { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Gagal sinkronisasi server."
+                }
+        }
+    }
+
+    fun refreshServerClock() {
+        viewModelScope.launch {
+            repository.probeServerTime(currentUserId)
+                .onSuccess { serverMs -> _serverNowMs.value = serverMs }
+        }
+    }
+
+    fun clearStatusMessage() {
+        _statusMessage.value = null
+    }
+
+    fun setCategory(category: MenuCategory) {
+        _selectedCategory.value = category
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun setOrderType(type: OrderType) {
+        _orderType.value = type
+    }
+
+    fun setTableNumber(table: String) {
+        _tableNumber.value = table
+    }
+
+    fun setDiscountMode(mode: DiscountMode) {
+        _discountMode.value = mode
+    }
+
+    fun setDiscountInput(input: String) {
+        _discountInput.value = input.filter { it.isDigit() }
+    }
+
+    fun addToCart(menu: MenuItem) {
+        if (menu.stock <= 0L || !menu.available) {
+            _statusMessage.value = "Stok '${menu.name}' sedang habis."
+            return
+        }
+        _cartItems.update { list ->
+            val idx = list.indexOfFirst { it.menu.id == menu.id }
+            if (idx >= 0) {
+                val existing = list[idx]
+                if (existing.quantity >= menu.stock) {
+                    _statusMessage.value = "Jumlah melebihi sisa stok (${menu.stock})."
+                    return@update list
+                }
+                list.toMutableList().apply {
+                    this[idx] = existing.copy(menu = menu, quantity = existing.quantity + 1)
+                }
+            } else {
+                list + CartItem(menu = menu, quantity = 1)
+            }
+        }
+    }
+
+    fun updateCartQuantity(menuId: String, delta: Int) {
+        _cartItems.update { list ->
+            list.mapNotNull { item ->
+                if (item.menu.id != menuId) {
+                    item
+                } else {
+                    val nextQty = item.quantity + delta
+                    when {
+                        nextQty <= 0 -> null
+                        nextQty > item.menu.stock -> {
+                            _statusMessage.value = "Stok maksimal untuk '${item.menu.name}' adalah ${item.menu.stock}."
+                            item
+                        }
+                        else -> item.copy(quantity = nextQty)
+                    }
+                }
+            }
+        }
+    }
+
+    fun updateCartItemNote(menuId: String, note: String) {
+        _cartItems.update { list ->
+            list.map { if (itemMatches(it, menuId)) it.copy(note = note.take(100)) else it }
+        }
+    }
+
+    private fun itemMatches(item: CartItem, menuId: String) = item.menu.id == menuId
+
+    fun clearCart() {
+        _cartItems.value = emptyList()
+        _discountInput.value = ""
+    }
+
+    fun checkout(paymentMethod: PaymentMethod, cashReceived: Long) {
+        val items = _cartItems.value
+        val totals = cartTotals.value
+        val settings = settingsState.value
+        if (items.isEmpty()) return
+
+        if (paymentMethod == PaymentMethod.TUNAI && cashReceived < totals.totalAmount) {
+            _statusMessage.value = "Uang tunai kurang dari total bayar."
+            return
+        }
+        val actualReceived = if (paymentMethod == PaymentMethod.TUNAI) cashReceived else totals.totalAmount
+        val change = (actualReceived - totals.totalAmount).coerceAtLeast(0L)
+
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.checkoutOrder(
+                userId = currentUserId,
+                cartItems = items,
+                orderType = _orderType.value,
+                tableNumber = _tableNumber.value,
+                paymentMethod = paymentMethod,
+                cashierName = settings.cashierName,
+                subtotal = totals.subtotal,
+                discountAmount = totals.discountAmount,
+                discountLabel = totals.discountLabel,
+                taxAmount = totals.taxAmount,
+                totalAmount = totals.totalAmount,
+                cashReceived = actualReceived,
+                changeAmount = change
+            ).onSuccess { record ->
+                clearCart()
+                _activeReceipt.value = record
+                refreshServerClock()
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Transaksi gagal diproses."
+                refreshServerClock()
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun openReceiptPreview(tx: TransactionRecord) {
+        _activeReceipt.value = tx
+    }
+
+    fun dismissReceiptPreview() {
+        _activeReceipt.value = null
+    }
+
+    fun saveMenuItem(
+        existingId: String?,
+        name: String,
+        category: String,
+        costPrice: Long,
+        sellingPrice: Long,
+        stock: Long,
+        imageUri: String,
+        available: Boolean,
+        onDone: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.upsertMenuItem(
+                userId = currentUserId,
+                existingId = existingId,
+                name = name,
+                category = category,
+                costPrice = costPrice,
+                sellingPrice = sellingPrice,
+                stock = stock,
+                imageUri = imageUri,
+                available = available
+            ).onSuccess {
+                _statusMessage.value = if (existingId == null) "Menu berhasil ditambahkan." else "Menu diperbarui."
+                onDone()
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Gagal menyimpan menu."
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun deleteMenuItem(menuId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.deleteMenuItem(currentUserId, menuId)
+                .onSuccess { _statusMessage.value = "Menu dihapus." }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal menghapus menu." }
+            _isBusy.value = false
+        }
+    }
+
+    fun addExpense(title: String, category: String, amount: Long, notes: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.addExpense(currentUserId, title, category, amount, notes)
+                .onSuccess {
+                    _statusMessage.value = "Pengeluaran dicatat."
+                    onDone()
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal mencatat pengeluaran." }
+            _isBusy.value = false
+        }
+    }
+
+    fun deleteExpense(expenseId: String) {
+        viewModelScope.launch {
+            repository.deleteExpense(currentUserId, expenseId)
+                .onSuccess { _statusMessage.value = "Pengeluaran dihapus." }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal menghapus pengeluaran." }
+        }
+    }
+
+    fun setReportPeriod(period: ReportPeriod) {
+        _reportPeriod.value = period
+    }
+
+    fun setCustomDateRange(startMs: Long, endMs: Long) {
+        _customDateRange.value = startMs to endMs
+        _reportPeriod.value = ReportPeriod.CUSTOM
+    }
+
+    fun updateSettings(
+        storeName: String,
+        storeAddress: String,
+        storePhone: String,
+        cashierName: String,
+        receiptFooter: String,
+        taxEnabled: Boolean,
+        taxPercent: Long
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.updateStoreSettings(
+                userId = currentUserId,
+                storeName = storeName,
+                storeAddress = storeAddress,
+                storePhone = storePhone,
+                cashierName = cashierName,
+                receiptFooter = receiptFooter,
+                taxEnabled = taxEnabled,
+                taxPercent = taxPercent
+            ).onSuccess {
+                _statusMessage.value = "Pengaturan toko tersimpan."
+            }.onFailure {
+                _statusMessage.value = it.localizedMessage ?: "Gagal menyimpan pengaturan."
+            }
+            _isBusy.value = false
+        }
+    }
+
+    // --- SUBSCRIPTION & PAYMENT GATEWAY ---
+
+    fun redeemVoucher(code: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.redeemVoucherCode(currentUserId, code)
+                .onSuccess { days ->
+                    _statusMessage.value = "Aktivasi berhasil! Masa aktif bertambah +$days hari."
+                    refreshServerClock()
+                    onSuccess()
+                }
+                .onFailure {
+                    _statusMessage.value = it.localizedMessage ?: "Kode voucher gagal digunakan."
+                }
+            _isBusy.value = false
+        }
+    }
+
+    fun startGatewayPayment(packageLabel: String, amount: Long, durationDays: Long, channel: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.createGatewayInvoice(currentUserId, packageLabel, amount, durationDays, channel)
+                .onSuccess { invoice ->
+                    _activeGatewayInvoice.value = invoice
+                }
+                .onFailure {
+                    _statusMessage.value = it.localizedMessage ?: "Gagal membuat tagihan pembayaran."
+                }
+            _isBusy.value = false
+        }
+    }
+
+    fun dismissGatewayInvoice() {
+        _activeGatewayInvoice.value = null
+    }
+
+    fun triggerWebhookSettlement(invoice: CigaraRepository.GatewayInvoiceResult) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.settleGatewayWebhook(
+                userId = currentUserId,
+                paymentDocId = invoice.paymentDocId,
+                packageLabel = invoice.packageLabelForWebhook(),
+                durationDays = invoice.durationDays
+            ).onSuccess {
+                _activeGatewayInvoice.value = null
+                _statusMessage.value = "Pembayaran diterima! Paket aktif +${invoice.durationDays} hari."
+                refreshServerClock()
+            }.onFailure {
+                _statusMessage.value = it.localizedMessage ?: "Verifikasi webhook gagal."
+            }
+            _isBusy.value = false
+        }
+    }
+
+    private fun CigaraRepository.GatewayInvoiceResult.packageLabelForWebhook(): String =
+        if (durationDays >= 90L) "Paket 3 Bulan (Gateway)" else "Paket 1 Bulan (Gateway)"
+
+    // --- SUPER ADMIN ---
+
+    fun verifySuperAdminPin(pin: String): Boolean {
+        val valid = pin.trim() == settingsState.value.superAdminPin
+        if (valid) _isSuperAdminUnlocked.value = true
+        else _statusMessage.value = "PIN Super Admin salah."
+        return valid
+    }
+
+    fun lockSuperAdminSession() {
+        _isSuperAdminUnlocked.value = false
+    }
+
+    fun adminExtend(days: Long) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminExtendDays(currentUserId, days)
+                .onSuccess {
+                    _statusMessage.value = "Masa aktif ditambah +$days hari."
+                    refreshServerClock()
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperpanjang masa aktif." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminSetExpiry(expiryMs: Long) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminSetExpiryTimestamp(currentUserId, expiryMs)
+                .onSuccess {
+                    _statusMessage.value = "Tanggal jatuh tempo diperbarui."
+                    refreshServerClock()
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal mengatur tanggal." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminSetLocked(locked: Boolean) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminToggleLock(currentUserId, locked)
+                .onSuccess {
+                    _statusMessage.value = if (locked) "Akses kasir dikunci paksa (Suspended)." else "Akses kasir dibuka kembali."
+                    refreshServerClock()
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal mengubah status kunci." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminCreateVoucher(customCode: String, durationDays: Long) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminGenerateVoucher(currentUserId, customCode, durationDays)
+                .onSuccess { code ->
+                    _statusMessage.value = "Kode token '$code' (+$durationDays hari) dibuat!"
+                }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal membuat voucher." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminUpdateBilling(priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminUpdateBillingConfig(currentUserId, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+                .onSuccess { _statusMessage.value = "Konfigurasi harga & WA Admin diperbarui." }
+                .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui konfigurasi." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminUpdatePin(newPin: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.adminUpdateSuperAdminPin(currentUserId, newPin)
+                .onSuccess {
+                    _statusMessage.value = "Kata sandi / PIN Super Admin berhasil diperbarui."
+                    onSuccess()
+                }
+                .onFailure {
+                    _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui kata sandi Super Admin."
+                }
+            _isBusy.value = false
+        }
+    }
+
+    private fun computePeriodBounds(
+        period: ReportPeriod,
+        customRange: Pair<Long, Long>?,
+        nowMs: Long
+    ): Pair<Long, Long> {
+        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+        return when (period) {
+            ReportPeriod.TODAY -> {
+                cal.set(Calendar.HOUR_OF_DAY, 0)
+                cal.set(Calendar.MINUTE, 0)
+                cal.set(Calendar.SECOND, 0)
+                cal.set(Calendar.MILLISECOND, 0)
+                val start = cal.timeInMillis
+                cal.set(Calendar.HOUR_OF_DAY, 23)
+                cal.set(Calendar.MINUTE, 59)
+                cal.set(Calendar.SECOND, 59)
+                start to cal.timeInMillis
+            }
+            ReportPeriod.THIS_WEEK -> {
+                cal.set(Calendar.DAY_OF_WEEK, cal.firstDayOfWeek)
+                cal.set(Calendar.HOUR_OF_DAY, 0)
+                cal.set(Calendar.MINUTE, 0)
+                cal.set(Calendar.SECOND, 0)
+                val start = cal.timeInMillis
+                start to (nowMs + 86_400_000L)
+            }
+            ReportPeriod.THIS_MONTH -> {
+                cal.set(Calendar.DAY_OF_MONTH, 1)
+                cal.set(Calendar.HOUR_OF_DAY, 0)
+                cal.set(Calendar.MINUTE, 0)
+                cal.set(Calendar.SECOND, 0)
+                val start = cal.timeInMillis
+                start to (nowMs + 86_400_000L)
+            }
+            ReportPeriod.CUSTOM -> {
+                if (customRange != null) {
+                    customRange.first to (customRange.second + 86_399_999L)
+                } else {
+                    0L to Long.MAX_VALUE
+                }
+            }
+        }
+    }
+}
