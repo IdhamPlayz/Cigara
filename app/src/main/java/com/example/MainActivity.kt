@@ -807,6 +807,17 @@ private fun CigaraAuthenticatedShell(
                 isLocalPinMode = isLocalPinMode,
                 onDismiss = { showManualRenewalSheet = false },
                 onRefreshClock = viewModel::refreshServerClock,
+                onConfirmDirectPayment = { packageLabel, method, amount, durationDays, referenceNote ->
+                    viewModel.activateDirectPayment(
+                        packageLabel = packageLabel,
+                        method = method,
+                        amount = amount,
+                        durationDays = durationDays,
+                        referenceNote = referenceNote
+                    ) {
+                        showManualRenewalSheet = false
+                    }
+                },
                 onRedeemVoucher = { code ->
                     viewModel.redeemVoucher(code) {
                         showManualRenewalSheet = false

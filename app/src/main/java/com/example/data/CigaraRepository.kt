@@ -108,7 +108,28 @@ class CigaraRepository(
         val docRef = userRoot(userId).collection("subscription").document("current")
         emitAll(
             docRef.snapshots()
-                .map { it.toObject(SubscriptionStatus::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .map { snap ->
+                    val status = snap.toObject(SubscriptionStatus::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    if (status != null) {
+                        val normalizedBank = if (status.adminBankInfo.isBlank() || status.adminBankInfo.startsWith("BCA 8830-1122-9900")) {
+                            "SeaBank : 901829066443"
+                        } else {
+                            status.adminBankInfo
+                        }
+                        val normalizedWa = if (status.adminWhatsapp.isBlank() || status.adminWhatsapp == "6281234567890") {
+                            "6281282845709"
+                        } else {
+                            status.adminWhatsapp
+                        }
+                        if (normalizedBank != status.adminBankInfo || normalizedWa != status.adminWhatsapp) {
+                            status.copy(adminBankInfo = normalizedBank, adminWhatsapp = normalizedWa)
+                        } else {
+                            status
+                        }
+                    } else {
+                        null
+                    }
+                }
                 .catch { error -> handleStreamError(error, OperationType.GET, docRef.path, userId) }
         )
     }
@@ -294,8 +315,8 @@ class CigaraRepository(
                             "lastServerSyncAt" to FieldValue.serverTimestamp(),
                             "priceMonthly" to 150_000L,
                             "priceQuarterly" to 400_000L,
-                            "adminWhatsapp" to "6281234567890",
-                            "adminBankInfo" to "BCA 8830-1122-9900 a.n. Cigara Tech",
+                            "adminWhatsapp" to "6281282845709",
+                            "adminBankInfo" to "SeaBank : 901829066443",
                             "createdAt" to FieldValue.serverTimestamp(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
@@ -450,8 +471,8 @@ class CigaraRepository(
                 "lastServerSyncAt" to FieldValue.serverTimestamp(),
                 "priceMonthly" to 150_000L,
                 "priceQuarterly" to 400_000L,
-                "adminWhatsapp" to "6281234567890",
-                "adminBankInfo" to "BCA 8830-1122-9900 a.n. Cigara Tech",
+                "adminWhatsapp" to "6281282845709",
+                "adminBankInfo" to "SeaBank : 901829066443",
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -1255,6 +1276,70 @@ class CigaraRepository(
         }
     }
 
+    override suspend fun activateDirectPayment(
+        userId: String,
+        packageLabel: String,
+        method: String,
+        amount: Long,
+        durationDays: Long,
+        referenceNote: String
+    ): Result<Long> {
+        val subRef = userRoot(userId).collection("subscription").document("current")
+        val payRef = userRoot(userId).collection("subscription_payments").document()
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val cleanDays = durationDays.coerceIn(1L, 3650L)
+            val cleanLabel = packageLabel.trim().ifBlank { "Paket +$cleanDays Hari" }.take(80)
+            val cleanMethod = method.trim().ifBlank { "QRIS" }.take(80)
+            val cleanRef = referenceNote.trim().ifBlank {
+                val prefix = if (cleanMethod.contains("QRIS", ignoreCase = true)) "QRIS" else "BANK"
+                "$prefix-${System.currentTimeMillis().toString().takeLast(6)}"
+            }.take(80)
+            val serverNowMs = probeServerTime(uid).getOrThrow()
+
+            val addedDays = db.runTransaction { transaction ->
+                val subSnap = transaction.get(subRef)
+                val currentExpMs = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: serverNowMs
+                val baseMs = maxOf(serverNowMs, currentExpMs)
+                val newExpiry = Timestamp(Date(baseMs + cleanDays * 86_400_000L))
+
+                transaction.update(
+                    subRef,
+                    mapOf(
+                        "planName" to cleanLabel,
+                        "locked" to false,
+                        "expiredAt" to newExpiry,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                transaction.set(
+                    payRef,
+                    mapOf(
+                        "userId" to uid,
+                        "packageLabel" to cleanLabel.take(100),
+                        "method" to cleanMethod,
+                        "amount" to amount.coerceIn(0L, 500_000_000L),
+                        "durationDays" to cleanDays,
+                        "status" to "PAID",
+                        "referenceCode" to cleanRef,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                cleanDays
+            }.await()
+
+            Result.success(addedDays)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, subRef.path)
+            Result.failure(e)
+        }
+    }
+
     // --- ADMIN OPERATIONS (idhamajja1122@gmail.com) ---
 
     suspend fun adminExtendDays(targetUserId: String, days: Long): Result<Unit> {
@@ -1411,12 +1496,19 @@ class CigaraRepository(
             requireUserId()
             requireAdmin()
             require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            val normalizedWa = adminWhatsapp.filter { it.isDigit() }.let { digits ->
+                when {
+                    digits.isBlank() -> "6281282845709"
+                    digits.startsWith("0") -> "62" + digits.drop(1)
+                    else -> digits
+                }
+            }.take(30)
             subRef.update(
                 mapOf(
                     "priceMonthly" to priceMonthly.coerceAtLeast(0L),
                     "priceQuarterly" to priceQuarterly.coerceAtLeast(0L),
-                    "adminWhatsapp" to adminWhatsapp.trim().ifBlank { "6281234567890" }.take(30),
-                    "adminBankInfo" to adminBankInfo.trim().ifBlank { "BCA 8830-1122-9900" }.take(200),
+                    "adminWhatsapp" to normalizedWa,
+                    "adminBankInfo" to adminBankInfo.trim().ifBlank { "SeaBank : 901829066443" }.take(200),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()

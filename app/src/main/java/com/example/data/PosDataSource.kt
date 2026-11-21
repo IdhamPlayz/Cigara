@@ -78,4 +78,13 @@ interface PosDataSource {
     ): Result<Unit>
 
     suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long>
+
+    suspend fun activateDirectPayment(
+        userId: String,
+        packageLabel: String,
+        method: String,
+        amount: Long,
+        durationDays: Long,
+        referenceNote: String = ""
+    ): Result<Long>
 }

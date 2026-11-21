@@ -85,8 +85,8 @@ data class SubscriptionStatus(
     val lastServerSyncAt: Timestamp? = null,
     val priceMonthly: Long = 150_000L,
     val priceQuarterly: Long = 400_000L,
-    val adminWhatsapp: String = "6281234567890",
-    val adminBankInfo: String = "BCA 8830-1122-9900 a.n. Cigara Tech",
+    val adminWhatsapp: String = "6281282845709",
+    val adminBankInfo: String = "SeaBank : 901829066443",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

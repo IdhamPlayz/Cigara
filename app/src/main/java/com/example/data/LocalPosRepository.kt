@@ -383,6 +383,39 @@ class LocalPosRepository(context: Context) : PosDataSource {
             }
         }
 
+    override suspend fun activateDirectPayment(
+        userId: String,
+        packageLabel: String,
+        method: String,
+        amount: Long,
+        durationDays: Long,
+        referenceNote: String
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanDays = durationDays.coerceIn(1L, 3650L)
+            val cleanLabel = packageLabel.trim().ifBlank { "Paket +$cleanDays Hari" }.take(80)
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowMs = System.currentTimeMillis()
+                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowMs)
+                val currentExpMs = currentSub.expiredAt?.toDate()?.time ?: nowMs
+                val baseMs = maxOf(nowMs, currentExpMs)
+                val newExpiry = Timestamp(Date(baseMs + cleanDays * 86_400_000L))
+                val nowTs = Timestamp(Date(nowMs))
+
+                subscriptionFlow.value = currentSub.copy(
+                    planName = cleanLabel,
+                    locked = false,
+                    expiredAt = newExpiry,
+                    lastServerSyncAt = nowTs,
+                    updatedAt = nowTs
+                )
+                persistLocked()
+                cleanDays
+            }
+        }
+    }
+
     private fun defaultLocalSubscription(nowMs: Long = System.currentTimeMillis()): SubscriptionStatus {
         val nowTs = Timestamp(Date(nowMs))
         return SubscriptionStatus(
@@ -394,8 +427,8 @@ class LocalPosRepository(context: Context) : PosDataSource {
             lastServerSyncAt = nowTs,
             priceMonthly = 150_000L,
             priceQuarterly = 400_000L,
-            adminWhatsapp = "6281234567890",
-            adminBankInfo = "BCA 8830-1122-9900 a.n. Cigara Tech",
+            adminWhatsapp = "6281282845709",
+            adminBankInfo = "SeaBank : 901829066443",
             createdAt = nowTs,
             updatedAt = nowTs
         )
@@ -650,8 +683,18 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 lastServerSyncAt = Timestamp(Date(subObj.optLong("lastServerSyncAtMs", System.currentTimeMillis()))),
                 priceMonthly = subObj.optLong("priceMonthly", 150_000L),
                 priceQuarterly = subObj.optLong("priceQuarterly", 400_000L),
-                adminWhatsapp = subObj.optString("adminWhatsapp", "6281234567890"),
-                adminBankInfo = subObj.optString("adminBankInfo", "BCA 8830-1122-9900 a.n. Cigara Tech"),
+                adminWhatsapp = subObj.optString("adminWhatsapp", "6281282845709")
+                    .let { saved ->
+                        if (saved.isBlank() || saved == "6281234567890") "6281282845709" else saved
+                    },
+                adminBankInfo = subObj.optString("adminBankInfo", "SeaBank : 901829066443")
+                    .let { saved ->
+                        if (saved.isBlank() || saved.startsWith("BCA 8830-1122-9900")) {
+                            "SeaBank : 901829066443"
+                        } else {
+                            saved
+                        }
+                    },
                 createdAt = Timestamp(Date(subObj.optLong("createdAtMs", System.currentTimeMillis()))),
                 updatedAt = Timestamp(Date(subObj.optLong("updatedAtMs", System.currentTimeMillis())))
             )

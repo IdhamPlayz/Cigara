@@ -24,10 +24,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
@@ -58,9 +62,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -91,15 +97,31 @@ fun SubscriptionLockOverlay(
     isLocalPinMode: Boolean = false,
     onDismiss: () -> Unit,
     onRefreshClock: () -> Unit,
+    onConfirmDirectPayment: (
+        packageLabel: String,
+        method: String,
+        amount: Long,
+        durationDays: Long,
+        referenceNote: String
+    ) -> Unit = { _, _, _, _, _ -> },
     onRedeemVoucher: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var selectedPkg by remember { mutableIntStateOf(1) } // 1 = 1 bulan, 3 = 3 bulan, 12 = 1 tahun
+    var selectedMethod by remember { mutableStateOf("QRIS") } // "QRIS" | "Transfer Bank"
     var voucherCode by remember { mutableStateOf("") }
     var showZoomedQris by remember { mutableStateOf(false) }
+    var showDirectConfirmDialog by remember { mutableStateOf(false) }
+    var paymentRefNote by remember { mutableStateOf("") }
 
     val priceYearly = if (subscription.priceMonthly > 0L) subscription.priceMonthly * 10L else 1_500_000L
+    val pkgDays = when (selectedPkg) {
+        3 -> 90L
+        12 -> 365L
+        else -> 30L
+    }
     val pkgLabel = when (selectedPkg) {
         3 -> "Paket 3 Bulan (+90 Hari)"
         12 -> "Paket 1 Tahun (+365 Hari)"
@@ -255,154 +277,294 @@ fun SubscriptionLockOverlay(
                         .testTag("pkg_1_year")
                 )
 
-                // Method 1: QRIS IDHAM STORE - SOFTWARE
-                Surface(
-                    color = SoftSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
+                // Payment Method Selection (QRIS / Transfer Bank -> Aktivasi Langsung)
+                Text("Pilih Metode Pembayaran (Langsung Aktif)", style = MaterialTheme.typography.titleSmall, color = ForestGreen)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    OutlinedButton(
+                        onClick = { selectedMethod = "QRIS" },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (selectedMethod == "QRIS") ForestGreenSoft else PureWhite,
+                            contentColor = ForestGreen
+                        ),
+                        border = BorderStroke(
+                            width = if (selectedMethod == "QRIS") 2.dp else 1.dp,
+                            color = if (selectedMethod == "QRIS") ForestGreen else BorderOutline
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("method_qris_tab")
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("QRIS", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { selectedMethod = "Transfer Bank" },
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (selectedMethod == "Transfer Bank") ForestGreenSoft else PureWhite,
+                            contentColor = ForestGreen
+                        ),
+                        border = BorderStroke(
+                            width = if (selectedMethod == "Transfer Bank") 2.dp else 1.dp,
+                            color = if (selectedMethod == "Transfer Bank") ForestGreen else BorderOutline
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("method_bank_tab")
+                    ) {
+                        Icon(Icons.Rounded.AccountBalance, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Transfer Bank", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (selectedMethod == "QRIS") {
+                    Surface(
+                        color = SoftSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = ForestGreen)
-                                Text(
-                                    text = "1. Bayar via QRIS Resmi",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = ForestGreen
-                                )
-                            }
-                            Surface(
-                                color = RosePinkSoft,
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(
-                                    text = Formatters.rupiah(pkgAmount),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    color = SlateDark,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = PureWhite,
-                            border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable { showZoomedQris = true }
-                                .testTag("qris_idham_card")
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Image(
-                                    painter = painterResource(id = R.drawable.qris_idham_store),
-                                    contentDescription = "QRIS IDHAM STORE - SOFTWARE",
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .widthIn(max = 260.dp)
-                                        .aspectRatio(0.71f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                )
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.ZoomIn,
-                                        contentDescription = null,
-                                        tint = ForestGreen,
-                                        modifier = Modifier.size(16.dp)
-                                    )
+                                    Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = ForestGreen)
                                     Text(
-                                        text = "Ketuk gambar untuk memperbesar QRIS",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = ForestGreen,
-                                        fontWeight = FontWeight.SemiBold
+                                        text = "Bayar via QRIS Resmi",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ForestGreen
+                                    )
+                                }
+                                Surface(
+                                    color = RosePinkSoft,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = Formatters.rupiah(pkgAmount),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SlateDark,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
                             }
-                        }
 
-                        Text(
-                            text = "Scan QRIS IDHAM STORE - SOFTWARE di atas dengan nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel), lalu kirim bukti transfer via WhatsApp untuk mendapatkan kode aktivasi.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SlateMuted,
-                            textAlign = TextAlign.Center
-                        )
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = PureWhite,
+                                border = BorderStroke(1.dp, BorderOutline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable { showZoomedQris = true }
+                                    .testTag("qris_idham_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.qris_idham_store),
+                                        contentDescription = "QRIS IDHAM STORE - SOFTWARE",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .widthIn(max = 260.dp)
+                                            .aspectRatio(0.71f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ZoomIn,
+                                            contentDescription = null,
+                                            tint = ForestGreen,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = "Ketuk gambar untuk memperbesar QRIS",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ForestGreen,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = "Scan QRIS di atas dengan nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel), lalu tekan tombol konfirmasi di bawah agar paket langsung aktif.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SlateMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
+                } else {
+                    Surface(
+                        color = SoftSurface,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.AccountBalance, contentDescription = null, tint = ForestGreen)
+                                    Text(
+                                        text = "Transfer Bank Resmi",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ForestGreen
+                                    )
+                                }
+                                Surface(
+                                    color = RosePinkSoft,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = Formatters.rupiah(pkgAmount),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SlateDark,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                color = PureWhite,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, BorderOutline),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Rekening Tujuan Transfer:", style = MaterialTheme.typography.labelSmall, color = SlateMuted)
+                                        Text(
+                                            text = subscription.adminBankInfo,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            color = SlateDark,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(subscription.adminBankInfo))
+                                            Toast.makeText(context, "Info rekening disalin.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    ) {
+                                        Icon(Icons.Rounded.ContentCopy, contentDescription = "Salin rekening", tint = ForestGreen)
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = "Transfer sesuai nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel) ke rekening di atas, lalu tekan tombol konfirmasi di bawah agar paket langsung aktif.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SlateMuted
+                            )
+                        }
+                    }
+                }
+
+                // Direct Instant Activation Button after QRIS / Bank Payment
+                Button(
+                    onClick = { showDirectConfirmDialog = true },
+                    enabled = !isBusy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("confirm_direct_payment_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ForestGreen,
+                        contentColor = PureWhite
+                    )
+                ) {
+                    Icon(Icons.Rounded.CheckCircle, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Sudah Bayar via $selectedMethod • Aktifkan Langsung",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val rawDigits = subscription.adminWhatsapp.filter { it.isDigit() }
+                        val waNum = when {
+                            rawDigits.isBlank() -> "6281282845709"
+                            rawDigits.startsWith("0") -> "62" + rawDigits.drop(1)
+                            else -> rawDigits
+                        }
+                        val msg = "Halo Admin Cigara POS, saya sudah bayar via $selectedMethod untuk $pkgLabel (${Formatters.rupiah(pkgAmount)})."
+                        val url = "https://wa.me/$waNum?text=${URLEncoder.encode(msg, "UTF-8")}"
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }.onFailure {
+                            Toast.makeText(context, "Tidak dapat membuka WhatsApp.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("whatsapp_confirm_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, RosePink),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = RosePinkSoft,
+                        contentColor = SlateDark
+                    )
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Kirim Bukti ke WhatsApp Admin (Opsional)", fontWeight = FontWeight.SemiBold)
                 }
 
                 HorizontalDivider(color = BorderOutline)
 
-                // Method 2: Bank Transfer, WhatsApp & Voucher Code
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Voucher Code Alternative
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "2. Transfer Bank & Aktivasi Kode Voucher",
+                        text = "Atau Punya Kode Voucher Aktivasi?",
                         style = MaterialTheme.typography.titleSmall,
                         color = ForestGreen
                     )
-                    Surface(
-                        color = RosePinkSoft,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp)) {
-                            Text("Alternatif Rekening Transfer Admin:", style = MaterialTheme.typography.labelSmall, color = SlateMuted)
-                            Text(
-                                text = subscription.adminBankInfo,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                color = SlateDark,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    Button(
-                        onClick = {
-                            val waNum = subscription.adminWhatsapp.filter { it.isDigit() }
-                            val msg = "Halo Admin Cigara POS, saya sudah transfer via QRIS/Bank untuk perpanjangan $pkgLabel (${Formatters.rupiah(pkgAmount)}). Mohon kirimkan kode aktivasi."
-                            val url = "https://wa.me/$waNum?text=${URLEncoder.encode(msg, "UTF-8")}"
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }.onFailure {
-                                Toast.makeText(context, "Tidak dapat membuka WhatsApp.", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("whatsapp_confirm_button"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RosePink,
-                            contentColor = SlateDark
-                        )
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Kirim Bukti Bayar via WhatsApp", fontWeight = FontWeight.Bold)
-                    }
-
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -501,6 +663,88 @@ fun SubscriptionLockOverlay(
             confirmButton = {
                 TextButton(onClick = { showZoomedQris = false }) {
                     Text("Tutup")
+                }
+            }
+        )
+    }
+
+    if (showDirectConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isBusy) showDirectConfirmDialog = false },
+            title = {
+                Text(
+                    text = "Konfirmasi Pembayaran $selectedMethod",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForestGreen,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Pastikan Anda telah menyelesaikan pembayaran berikut agar paket langsung diaktifkan:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateDark
+                    )
+                    Surface(
+                        color = ForestGreenSoft,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(pkgLabel, style = MaterialTheme.typography.titleSmall, color = ForestGreenDark, fontWeight = FontWeight.Bold)
+                            Text("Metode: $selectedMethod", style = MaterialTheme.typography.bodySmall, color = SlateDark)
+                            Text(
+                                text = "Total: ${Formatters.rupiah(pkgAmount)}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = ForestGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = paymentRefNote,
+                        onValueChange = { paymentRefNote = it.take(60) },
+                        label = { Text("Nama Pengirim / No. Ref (Opsional)") },
+                        placeholder = { Text("Contoh: BCA a.n. Budi / QRIS") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("direct_payment_ref_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDirectConfirmDialog = false
+                        val ref = paymentRefNote.trim()
+                        paymentRefNote = ""
+                        onConfirmDirectPayment(
+                            pkgLabel,
+                            selectedMethod,
+                            pkgAmount,
+                            pkgDays,
+                            ref
+                        )
+                    },
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                    modifier = Modifier.testTag("confirm_activate_now_button")
+                ) {
+                    Text("Aktifkan Sekarang", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDirectConfirmDialog = false },
+                    enabled = !isBusy
+                ) {
+                    Text("Batal")
                 }
             }
         )

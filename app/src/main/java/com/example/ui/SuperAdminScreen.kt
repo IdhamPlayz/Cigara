@@ -166,10 +166,10 @@ fun AdminDashboardScreen(
         mutableStateOf((sub?.priceQuarterly ?: 400_000L).toString())
     }
     var adminWaText by remember(selectedUid, sub?.adminWhatsapp) {
-        mutableStateOf(sub?.adminWhatsapp ?: "6281234567890")
+        mutableStateOf(sub?.adminWhatsapp ?: "6281282845709")
     }
     var adminBankText by remember(selectedUid, sub?.adminBankInfo) {
-        mutableStateOf(sub?.adminBankInfo ?: "BCA 8830-1122-9900 a.n. Cigara Tech")
+        mutableStateOf(sub?.adminBankInfo ?: "SeaBank : 901829066443")
     }
 
     LazyColumn(

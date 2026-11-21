@@ -822,6 +822,34 @@ class PosViewModel(
         }
     }
 
+    fun activateDirectPayment(
+        packageLabel: String,
+        method: String,
+        amount: Long,
+        durationDays: Long,
+        referenceNote: String = "",
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.activateDirectPayment(
+                userId = currentUserId,
+                packageLabel = packageLabel,
+                method = method,
+                amount = amount,
+                durationDays = durationDays,
+                referenceNote = referenceNote
+            ).onSuccess { days ->
+                _statusMessage.value = "Pembayaran $method dikonfirmasi! Paket aktif bertambah +$days hari."
+                refreshServerClock()
+                onSuccess()
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Gagal mengaktifkan paket pembayaran."
+            }
+            _isBusy.value = false
+        }
+    }
+
     // --- ADMIN SAAS MANAGEMENT ---
 
     fun selectTenant(userId: String) {
