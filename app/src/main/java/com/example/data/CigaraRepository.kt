@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.example.R
 import com.example.model.CartItem
+import com.example.model.CheckoutOutcome
+import com.example.model.DatabaseBackupResult
 import com.example.model.ExpenseRecord
 import com.example.model.MenuCategory
 import com.example.model.MenuItem
@@ -13,6 +15,8 @@ import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
 import com.example.model.TenantProfile
+import com.example.model.TransactionFeed
+import com.example.model.TransactionLineItem
 import com.example.model.TransactionRecord
 import com.example.model.VoucherToken
 import com.google.firebase.Firebase
@@ -23,10 +27,12 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -35,6 +41,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,18 +50,32 @@ import java.util.UUID
 class CigaraRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
-) {
+) : PosDataSource {
     companion object {
         const val ADMIN_EMAIL = "idhamajja1122@gmail.com"
+        private const val SERVER_PROBE_TIMEOUT_MS = 3_500L
 
         fun isAdminEmail(email: String?): Boolean =
             email?.trim()?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+
+        fun isOfflineException(error: Throwable): Boolean {
+            if (error is TimeoutCancellationException) return true
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError != null) {
+                return firestoreError.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                    firestoreError.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+            }
+            val msg = error.message.orEmpty()
+            return msg.contains("offline", ignoreCase = true) ||
+                msg.contains("unavailable", ignoreCase = true) ||
+                msg.contains("network", ignoreCase = true)
+        }
     }
 
     constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
+        FirestoreProvider.getDatabase(context)
     )
 
     private val syncMutex = Mutex()
@@ -83,7 +104,7 @@ class CigaraRepository(
         )
     }
 
-    fun observeSubscription(userId: String): Flow<SubscriptionStatus?> = flow {
+    override fun observeSubscription(userId: String): Flow<SubscriptionStatus?> = flow {
         val docRef = userRoot(userId).collection("subscription").document("current")
         emitAll(
             docRef.snapshots()
@@ -92,7 +113,7 @@ class CigaraRepository(
         )
     }
 
-    fun observeSettings(userId: String): Flow<StoreSettings?> = flow {
+    override fun observeSettings(userId: String): Flow<StoreSettings?> = flow {
         val docRef = userRoot(userId).collection("settings").document("store")
         emitAll(
             docRef.snapshots()
@@ -101,7 +122,7 @@ class CigaraRepository(
         )
     }
 
-    fun observeMenus(userId: String): Flow<List<MenuItem>> = flow {
+    override fun observeMenus(userId: String): Flow<List<MenuItem>> = flow {
         val colRef = userRoot(userId).collection("menus")
         emitAll(
             colRef.orderBy("name", Query.Direction.ASCENDING).snapshots()
@@ -110,16 +131,32 @@ class CigaraRepository(
         )
     }
 
-    fun observeTransactions(userId: String): Flow<List<TransactionRecord>> = flow {
+    override fun observeTransactionsWithMetadata(userId: String): Flow<TransactionFeed> = flow {
         val colRef = userRoot(userId).collection("transactions")
         emitAll(
-            colRef.orderBy("createdAt", Query.Direction.DESCENDING).snapshots()
-                .map { snap -> snap.toObjects(TransactionRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+            colRef.orderBy("createdAt", Query.Direction.DESCENDING)
+                .snapshots(MetadataChanges.INCLUDE)
+                .map { snap ->
+                    val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    val txs = snap.toObjects(TransactionRecord::class.java, est)
+                    val pendingIds = snap.documents
+                        .filter { it.metadata.hasPendingWrites() }
+                        .map { it.id }
+                        .toSet()
+                    TransactionFeed(
+                        transactions = txs,
+                        pendingWriteIds = pendingIds,
+                        isFromCache = snap.metadata.isFromCache
+                    )
+                }
                 .catch { error -> handleStreamError(error, OperationType.LIST, colRef.path, userId) }
         )
     }
 
-    fun observeExpenses(userId: String): Flow<List<ExpenseRecord>> = flow {
+    fun observeTransactions(userId: String): Flow<List<TransactionRecord>> =
+        observeTransactionsWithMetadata(userId).map { it.transactions }
+
+    override fun observeExpenses(userId: String): Flow<List<ExpenseRecord>> = flow {
         val colRef = userRoot(userId).collection("expenses")
         emitAll(
             colRef.orderBy("createdAt", Query.Direction.DESCENDING).snapshots()
@@ -158,106 +195,141 @@ class CigaraRepository(
         throw error
     }
 
+    override suspend fun waitForPendingWrites(): Result<Unit> {
+        return try {
+            requireUserId()
+            db.waitForPendingWrites().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, "pending_writes")
+            Result.failure(e)
+        }
+    }
+
     /**
      * Probes authoritative Firestore server timestamp (immune to device clock tampering)
      * and seeds initial Cigara POS trial + demo catalog if first launch.
+     * Falls back cleanly to local persistent cache when offline.
      */
-    suspend fun syncServerTimeAndInitializeStore(userId: String): Result<Long> = syncMutex.withLock {
+    override suspend fun syncServerTimeAndInitializeStore(
+        userId: String,
+        isOnline: Boolean
+    ): Result<Long> = syncMutex.withLock {
         val subRef = userRoot(userId).collection("subscription").document("current")
         val settingsRef = userRoot(userId).collection("settings").document("store")
         return@withLock try {
             val uid = requireUserId()
             check(uid == userId) { "Sesi pengguna tidak cocok." }
 
-            // 1. Ensure settings exists first so we always have a server-timestamp anchor
-            val settingsSnap = settingsRef.get(Source.SERVER).await()
-            if (!settingsSnap.exists()) {
-                val defaultSettings = mapOf(
-                    "userId" to uid,
-                    "storeName" to "CIGARA - COFFEE AND EATERY",
-                    "storeAddress" to "Jl. Pantai Tropis No. 18, Bali - Indonesia",
-                    "storePhone" to "0812-3456-7890",
-                    "cashierName" to (auth.currentUser?.displayName?.takeIf { it.isNotBlank() } ?: "Kasir Utama"),
-                    "receiptFooter" to "Terima kasih telah berkunjung ke Cigara Coffee & Eatery!",
-                    "taxEnabled" to true,
-                    "taxPercent" to 10L,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                settingsRef.set(defaultSettings).await()
-            } else {
-                settingsRef.update(mapOf("updatedAt" to FieldValue.serverTimestamp())).await()
+            if (!isOnline) {
+                return@withLock readCachedServerClockFallback(subRef, settingsRef)
             }
 
-            val freshSettings = settingsRef.get(Source.SERVER).await()
-            val resolvedStoreName = freshSettings.getString("storeName")
-                ?.takeIf { it.isNotBlank() }
-                ?.take(100)
-                ?: "CIGARA - COFFEE AND EATERY"
-            val ownerEmail = auth.currentUser?.email.orEmpty().trim().take(120)
+            try {
+                withTimeout(SERVER_PROBE_TIMEOUT_MS + 2_500L) {
+                    // 1. Ensure settings exists first so we always have a server-timestamp anchor
+                    val settingsSnap = settingsRef.get(Source.SERVER).await()
+                    if (!settingsSnap.exists()) {
+                        val defaultSettings = mapOf(
+                            "userId" to uid,
+                            "storeName" to "CIGARA - COFFEE AND EATERY",
+                            "storeAddress" to "Jl. Pantai Tropis No. 18, Bali - Indonesia",
+                            "storePhone" to "0812-3456-7890",
+                            "cashierName" to (auth.currentUser?.displayName?.takeIf { it.isNotBlank() } ?: "Kasir Utama"),
+                            "receiptFooter" to "Terima kasih telah berkunjung ke Cigara Coffee & Eatery!",
+                            "taxEnabled" to true,
+                            "taxPercent" to 10L,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        settingsRef.set(defaultSettings).await()
+                    } else {
+                        settingsRef.update(mapOf("updatedAt" to FieldValue.serverTimestamp())).await()
+                    }
 
-            // Upsert /users/{uid} directory profile so Admin can list and manage stores remotely
-            val tenantRef = userRoot(uid)
-            val tenantSnap = tenantRef.get(Source.SERVER).await()
-            if (!tenantSnap.exists()) {
-                tenantRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "ownerEmail" to ownerEmail,
-                        "storeName" to resolvedStoreName,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                tenantRef.update(
-                    mapOf(
-                        "ownerEmail" to ownerEmail,
-                        "storeName" to resolvedStoreName,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                    val freshSettings = settingsRef.get(Source.SERVER).await()
+                    val resolvedStoreName = freshSettings.getString("storeName")
+                        ?.takeIf { it.isNotBlank() }
+                        ?.take(100)
+                        ?: "CIGARA - COFFEE AND EATERY"
+                    val ownerEmail = auth.currentUser?.email.orEmpty().trim().take(120)
+
+                    // Upsert /users/{uid} directory profile so Admin can list and manage stores remotely
+                    val tenantRef = userRoot(uid)
+                    val tenantSnap = tenantRef.get(Source.SERVER).await()
+                    if (!tenantSnap.exists()) {
+                        tenantRef.set(
+                            mapOf(
+                                "userId" to uid,
+                                "ownerEmail" to ownerEmail,
+                                "storeName" to resolvedStoreName,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    } else {
+                        tenantRef.update(
+                            mapOf(
+                                "ownerEmail" to ownerEmail,
+                                "storeName" to resolvedStoreName,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+
+                    val serverNowMs = freshSettings.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
+                        ?: System.currentTimeMillis()
+
+                    // 2. Ensure subscription exists with 7-day trial anchored strictly to server time
+                    val subSnap = subRef.get(Source.SERVER).await()
+                    if (!subSnap.exists()) {
+                        val trialExpiry = Timestamp(Date(serverNowMs + 7L * 86_400_000L))
+                        val initialSub = mapOf(
+                            "userId" to uid,
+                            "planName" to "Trial 7 Hari",
+                            "locked" to false,
+                            "expiredAt" to trialExpiry,
+                            "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                            "priceMonthly" to 150_000L,
+                            "priceQuarterly" to 400_000L,
+                            "adminWhatsapp" to "6281234567890",
+                            "adminBankInfo" to "BCA 8830-1122-9900 a.n. Cigara Tech",
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        subRef.set(initialSub).await()
+                    } else {
+                        subRef.update(
+                            mapOf(
+                                "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+
+                    val freshSub = subRef.get(Source.SERVER).await()
+                    val authoritativeNowMs = freshSub.getTimestamp("lastServerSyncAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
+                        ?: freshSub.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
+                        ?: serverNowMs
+
+                    // 3. Seed initial demo menu, transactions, and expenses if empty
+                    seedInitialDataIfEmpty(uid)
+
+                    Result.success(authoritativeNowMs)
+                }
+            } catch (timeout: TimeoutCancellationException) {
+                Log.w("CigaraRepository", "Server sync timed out; falling back to local cache", timeout)
+                readCachedServerClockFallback(subRef, settingsRef)
+            } catch (e: Exception) {
+                if (isOfflineException(e)) {
+                    Log.w("CigaraRepository", "Offline during store init; falling back to local cache", e)
+                    readCachedServerClockFallback(subRef, settingsRef)
+                } else {
+                    throw e
+                }
             }
-
-            val serverNowMs = freshSettings.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
-                ?: System.currentTimeMillis()
-
-            // 2. Ensure subscription exists with 7-day trial anchored strictly to server time
-            val subSnap = subRef.get(Source.SERVER).await()
-            if (!subSnap.exists()) {
-                val trialExpiry = Timestamp(Date(serverNowMs + 7L * 86_400_000L))
-                val initialSub = mapOf(
-                    "userId" to uid,
-                    "planName" to "Trial 7 Hari",
-                    "locked" to false,
-                    "expiredAt" to trialExpiry,
-                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
-                    "priceMonthly" to 150_000L,
-                    "priceQuarterly" to 400_000L,
-                    "adminWhatsapp" to "6281234567890",
-                    "adminBankInfo" to "BCA 8830-1122-9900 a.n. Cigara Tech",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                subRef.set(initialSub).await()
-            } else {
-                subRef.update(
-                    mapOf(
-                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            val freshSub = subRef.get(Source.SERVER).await()
-            val authoritativeNowMs = freshSub.getTimestamp("lastServerSyncAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
-                ?: freshSub.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
-                ?: serverNowMs
-
-            // 3. Seed initial demo menu, transactions, and expenses if empty
-            seedInitialDataIfEmpty(uid)
-
-            Result.success(authoritativeNowMs)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -266,34 +338,65 @@ class CigaraRepository(
         }
     }
 
-    suspend fun probeServerTime(userId: String): Result<Long> = syncMutex.withLock {
+    private suspend fun readCachedServerClockFallback(
+        subRef: com.google.firebase.firestore.DocumentReference,
+        settingsRef: com.google.firebase.firestore.DocumentReference
+    ): Result<Long> {
+        val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        val cachedSub = runCatching { subRef.get(Source.CACHE).await() }.getOrNull()
+        val cachedSettings = runCatching { settingsRef.get(Source.CACHE).await() }.getOrNull()
+        if (cachedSub != null && cachedSub.exists()) {
+            val cachedSyncMs = cachedSub.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: cachedSub.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: cachedSettings?.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: System.currentTimeMillis()
+            return Result.success(maxOf(cachedSyncMs, System.currentTimeMillis()))
+        }
+        return Result.failure(
+            IllegalStateException("Offline: tidak dapat memuat data toko karena belum pernah tersinkronisasi ke perangkat.")
+        )
+    }
+
+    override suspend fun probeServerTime(userId: String, isOnline: Boolean): Result<Long> = syncMutex.withLock {
         val subRef = userRoot(userId).collection("subscription").document("current")
+        val settingsRef = userRoot(userId).collection("settings").document("store")
         return@withLock try {
             val uid = requireUserId()
             check(uid == userId)
-            val existingSnap = subRef.get(Source.SERVER).await()
-            if (!existingSnap.exists()) {
-                return@withLock initializeInsideLock(uid)
+            if (!isOnline) {
+                return@withLock readCachedServerClockFallback(subRef, settingsRef)
             }
-            subRef.update(
-                mapOf(
-                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            val snap = subRef.get(Source.SERVER).await()
-            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            val serverMs = snap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
-                ?: snap.getTimestamp("updatedAt", est)?.toDate()?.time
-                ?: existingSnap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
-                ?: existingSnap.getTimestamp("updatedAt", est)?.toDate()?.time
-                ?: System.currentTimeMillis()
+            val serverMs = withTimeout(SERVER_PROBE_TIMEOUT_MS) {
+                val existingSnap = subRef.get(Source.SERVER).await()
+                if (!existingSnap.exists()) {
+                    return@withTimeout initializeInsideLock(uid).getOrThrow()
+                }
+                subRef.update(
+                    mapOf(
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+                val snap = subRef.get(Source.SERVER).await()
+                val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                snap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                    ?: snap.getTimestamp("updatedAt", est)?.toDate()?.time
+                    ?: existingSnap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                    ?: existingSnap.getTimestamp("updatedAt", est)?.toDate()?.time
+                    ?: System.currentTimeMillis()
+            }
             Result.success(serverMs)
+        } catch (timeout: TimeoutCancellationException) {
+            readCachedServerClockFallback(subRef, settingsRef)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, subRef.path)
-            Result.failure(e)
+            if (isOfflineException(e)) {
+                readCachedServerClockFallback(subRef, settingsRef)
+            } else {
+                handleFirestoreError(e, OperationType.UPDATE, subRef.path)
+                Result.failure(e)
+            }
         }
     }
 
@@ -528,7 +631,7 @@ class CigaraRepository(
         txBatch.commit().await()
     }
 
-    suspend fun checkoutOrder(
+    override suspend fun checkoutOrder(
         userId: String,
         cartItems: List<CartItem>,
         orderType: OrderType,
@@ -541,8 +644,10 @@ class CigaraRepository(
         taxAmount: Long,
         totalAmount: Long,
         cashReceived: Long,
-        changeAmount: Long
-    ): Result<TransactionRecord> {
+        changeAmount: Long,
+        isOnline: Boolean,
+        onQueuedSyncFailure: ((Throwable) -> Unit)?
+    ): Result<CheckoutOutcome> {
         val txCol = userRoot(userId).collection("transactions")
         val subRef = userRoot(userId).collection("subscription").document("current")
         val txDocRef = txCol.document()
@@ -552,11 +657,7 @@ class CigaraRepository(
             require(cartItems.isNotEmpty()) { "Keranjang masih kosong." }
             require(cartItems.size <= 50) { "Maksimal 50 jenis item per struk." }
 
-            // Refresh server sync timestamp before checkout
-            val serverMs = probeServerTime(uid).getOrThrow()
-            val receiptNum = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(serverMs))
             val totalCost = cartItems.sumOf { it.menu.costPrice * it.quantity.toLong() }
-
             val lineMaps = cartItems.map { item ->
                 mapOf(
                     "menuId" to item.menu.id,
@@ -567,80 +668,140 @@ class CigaraRepository(
                     "note" to item.note.take(100)
                 )
             }
-
+            val cleanCashier = cashierName.ifBlank { "Kasir Utama" }.take(60)
+            val cleanTable = if (orderType == OrderType.DINE_IN) tableNumber.take(30) else ""
+            val cleanDiscountLabel = discountLabel.take(40)
             val isAdmin = isAdminEmail(auth.currentUser?.email)
-            db.runTransaction { transaction ->
-                val subSnap = transaction.get(subRef)
-                val locked = subSnap.getBoolean("locked") ?: true
-                val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
-                if (!isAdmin && (locked || serverMs >= expiredAt)) {
-                    throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
-                }
 
-                // Verify and decrement stock for each menu item
-                val menuUpdates = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, Long>>()
-                for (item in cartItems) {
-                    val mRef = userRoot(uid).collection("menus").document(item.menu.id)
-                    val mSnap = transaction.get(mRef)
-                    val currentStock = mSnap.getLong("stock") ?: 0L
-                    if (currentStock < item.quantity) {
-                        throw IllegalStateException("Stok '${item.menu.name}' tidak mencukupi (sisa $currentStock).")
+            if (isOnline) {
+                try {
+                    val serverMs = withTimeout(SERVER_PROBE_TIMEOUT_MS) {
+                        val existingSub = subRef.get(Source.SERVER).await()
+                        if (!existingSub.exists()) {
+                            initializeInsideLock(uid).getOrThrow()
+                        } else {
+                            subRef.update(
+                                mapOf(
+                                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                            val snap = subRef.get(Source.SERVER).await()
+                            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            snap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                                ?: snap.getTimestamp("updatedAt", est)?.toDate()?.time
+                                ?: System.currentTimeMillis()
+                        }
                     }
-                    menuUpdates.add(mRef to (currentStock - item.quantity.toLong()))
-                }
 
-                menuUpdates.forEach { (ref, newStock) ->
-                    transaction.update(
-                        ref,
-                        mapOf(
-                            "stock" to newStock,
-                            "updatedAt" to FieldValue.serverTimestamp()
+                    val receiptNum = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(serverMs))
+
+                    db.runTransaction { transaction ->
+                        val subSnap = transaction.get(subRef)
+                        val locked = subSnap.getBoolean("locked") ?: true
+                        val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
+                        if (!isAdmin && (locked || serverMs >= expiredAt)) {
+                            throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
+                        }
+
+                        // Verify and decrement stock for each menu item
+                        val menuUpdates = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, Long>>()
+                        for (item in cartItems) {
+                            val mRef = userRoot(uid).collection("menus").document(item.menu.id)
+                            val mSnap = transaction.get(mRef)
+                            val currentStock = mSnap.getLong("stock") ?: 0L
+                            if (currentStock < item.quantity) {
+                                throw IllegalStateException("Stok '${item.menu.name}' tidak mencukupi (sisa $currentStock).")
+                            }
+                            menuUpdates.add(mRef to (currentStock - item.quantity.toLong()))
+                        }
+
+                        menuUpdates.forEach { (ref, newStock) ->
+                            transaction.update(
+                                ref,
+                                mapOf(
+                                    "stock" to newStock,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                        }
+
+                        val payload = mapOf(
+                            "userId" to uid,
+                            "receiptNumber" to receiptNum,
+                            "cashierName" to cleanCashier,
+                            "orderType" to orderType.label,
+                            "tableNumber" to cleanTable,
+                            "paymentMethod" to paymentMethod.label,
+                            "items" to lineMaps,
+                            "subtotal" to subtotal,
+                            "discountAmount" to discountAmount,
+                            "discountLabel" to cleanDiscountLabel,
+                            "taxAmount" to taxAmount,
+                            "totalAmount" to totalAmount,
+                            "totalCost" to totalCost,
+                            "cashReceived" to cashReceived,
+                            "changeAmount" to changeAmount,
+                            "createdAt" to FieldValue.serverTimestamp()
                         )
-                    )
+                        transaction.set(txDocRef, payload)
+                    }.await()
+
+                    val createdSnap = txDocRef.get(Source.DEFAULT).await()
+                    val record = createdSnap.toObject(TransactionRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        ?: buildFallbackTransactionRecord(
+                            id = txDocRef.id,
+                            uid = uid,
+                            receiptNum = receiptNum,
+                            cashierName = cleanCashier,
+                            orderType = orderType,
+                            tableNumber = cleanTable,
+                            paymentMethod = paymentMethod,
+                            cartItems = cartItems,
+                            subtotal = subtotal,
+                            discountAmount = discountAmount,
+                            discountLabel = cleanDiscountLabel,
+                            taxAmount = taxAmount,
+                            totalAmount = totalAmount,
+                            totalCost = totalCost,
+                            cashReceived = cashReceived,
+                            changeAmount = changeAmount,
+                            createdAtMs = serverMs
+                        )
+                    return Result.success(CheckoutOutcome(record = record, queuedOffline = false))
+                } catch (timeout: TimeoutCancellationException) {
+                    Log.w("CigaraRepository", "Online checkout timed out; queueing offline batch", timeout)
+                } catch (e: Exception) {
+                    if (!isOfflineException(e)) {
+                        throw e
+                    }
+                    Log.w("CigaraRepository", "Network unavailable during checkout; queueing offline batch", e)
                 }
+            }
 
-                val payload = mapOf(
-                    "userId" to uid,
-                    "receiptNumber" to receiptNum,
-                    "cashierName" to cashierName.ifBlank { "Kasir Utama" }.take(60),
-                    "orderType" to orderType.label,
-                    "tableNumber" to if (orderType == OrderType.DINE_IN) tableNumber.take(30) else "",
-                    "paymentMethod" to paymentMethod.label,
-                    "items" to lineMaps,
-                    "subtotal" to subtotal,
-                    "discountAmount" to discountAmount,
-                    "discountLabel" to discountLabel.take(40),
-                    "taxAmount" to taxAmount,
-                    "totalAmount" to totalAmount,
-                    "totalCost" to totalCost,
-                    "cashReceived" to cashReceived,
-                    "changeAmount" to changeAmount,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-                transaction.set(txDocRef, payload)
-            }.await()
-
-            val createdSnap = txDocRef.get(Source.SERVER).await()
-            val record = createdSnap.toObject(TransactionRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                ?: TransactionRecord(
-                    id = txDocRef.id,
-                    userId = uid,
-                    receiptNumber = receiptNum,
-                    cashierName = cashierName,
-                    orderType = orderType.label,
-                    tableNumber = tableNumber,
-                    paymentMethod = paymentMethod.label,
-                    subtotal = subtotal,
-                    discountAmount = discountAmount,
-                    discountLabel = discountLabel,
-                    taxAmount = taxAmount,
-                    totalAmount = totalAmount,
-                    totalCost = totalCost,
-                    cashReceived = cashReceived,
-                    changeAmount = changeAmount,
-                    createdAt = Timestamp(Date(serverMs))
-                )
-            Result.success(record)
+            // Offline persistence queue path: validates against local cache & commits atomic WriteBatch locally
+            val queuedOutcome = queueOfflineCheckout(
+                uid = uid,
+                isAdmin = isAdmin,
+                subRef = subRef,
+                txDocRef = txDocRef,
+                cartItems = cartItems,
+                lineMaps = lineMaps,
+                orderType = orderType,
+                tableNumber = cleanTable,
+                paymentMethod = paymentMethod,
+                cashierName = cleanCashier,
+                subtotal = subtotal,
+                discountAmount = discountAmount,
+                discountLabel = cleanDiscountLabel,
+                taxAmount = taxAmount,
+                totalAmount = totalAmount,
+                totalCost = totalCost,
+                cashReceived = cashReceived,
+                changeAmount = changeAmount,
+                onQueuedSyncFailure = onQueuedSyncFailure
+            )
+            Result.success(queuedOutcome)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -649,7 +810,165 @@ class CigaraRepository(
         }
     }
 
-    suspend fun upsertMenuItem(
+    private suspend fun queueOfflineCheckout(
+        uid: String,
+        isAdmin: Boolean,
+        subRef: com.google.firebase.firestore.DocumentReference,
+        txDocRef: com.google.firebase.firestore.DocumentReference,
+        cartItems: List<CartItem>,
+        lineMaps: List<Map<String, Any>>,
+        orderType: OrderType,
+        tableNumber: String,
+        paymentMethod: PaymentMethod,
+        cashierName: String,
+        subtotal: Long,
+        discountAmount: Long,
+        discountLabel: String,
+        taxAmount: Long,
+        totalAmount: Long,
+        totalCost: Long,
+        cashReceived: Long,
+        changeAmount: Long,
+        onQueuedSyncFailure: ((Throwable) -> Unit)?
+    ): CheckoutOutcome {
+        val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+        val subSnap = runCatching { subRef.get(Source.CACHE).await() }.getOrNull()
+        val cachedSyncMs = subSnap?.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+            ?: subSnap?.getTimestamp("updatedAt", est)?.toDate()?.time
+            ?: 0L
+        val effectiveNowMs = maxOf(cachedSyncMs, System.currentTimeMillis())
+
+        if (!isAdmin) {
+            if (subSnap == null || !subSnap.exists()) {
+                throw IllegalStateException("Data langganan belum tersimpan offline. Hubungkan ke internet terlebih dahulu.")
+            }
+            val locked = subSnap.getBoolean("locked") ?: true
+            val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
+            if (locked || effectiveNowMs >= expiredAt) {
+                throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
+            }
+        }
+
+        val batch = db.batch()
+        for (item in cartItems) {
+            val mRef = userRoot(uid).collection("menus").document(item.menu.id)
+            val mSnap = runCatching { mRef.get(Source.CACHE).await() }.getOrNull()
+            val currentStock = mSnap?.getLong("stock") ?: item.menu.stock
+            if (currentStock < item.quantity) {
+                throw IllegalStateException("Stok '${item.menu.name}' tidak mencukupi (sisa $currentStock).")
+            }
+            batch.update(
+                mRef,
+                mapOf(
+                    "stock" to FieldValue.increment(-item.quantity.toLong()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+        }
+
+        val receiptNum = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(effectiveNowMs))
+        val payload = mapOf(
+            "userId" to uid,
+            "receiptNumber" to receiptNum,
+            "cashierName" to cashierName,
+            "orderType" to orderType.label,
+            "tableNumber" to tableNumber,
+            "paymentMethod" to paymentMethod.label,
+            "items" to lineMaps,
+            "subtotal" to subtotal,
+            "discountAmount" to discountAmount,
+            "discountLabel" to discountLabel,
+            "taxAmount" to taxAmount,
+            "totalAmount" to totalAmount,
+            "totalCost" to totalCost,
+            "cashReceived" to cashReceived,
+            "changeAmount" to changeAmount,
+            "createdAt" to FieldValue.serverTimestamp()
+        )
+        batch.set(txDocRef, payload)
+
+        // Commit writes immediately to Firestore's persistent local queue without blocking on server ACK.
+        // Server sync happens automatically once connectivity is restored.
+        val commitTask = batch.commit()
+        commitTask.addOnFailureListener { err ->
+            handleFirestoreError(err, OperationType.CREATE, txDocRef.path)
+            onQueuedSyncFailure?.invoke(err)
+        }
+
+        // Reading from CACHE executes after batch.commit() on Firestore's serial queue, ensuring
+        // the mutation is persisted in SQLite cache before returning to the UI.
+        val cachedSnap = runCatching { txDocRef.get(Source.CACHE).await() }.getOrNull()
+        val record = cachedSnap?.toObject(TransactionRecord::class.java, est)
+            ?: buildFallbackTransactionRecord(
+                id = txDocRef.id,
+                uid = uid,
+                receiptNum = receiptNum,
+                cashierName = cashierName,
+                orderType = orderType,
+                tableNumber = tableNumber,
+                paymentMethod = paymentMethod,
+                cartItems = cartItems,
+                subtotal = subtotal,
+                discountAmount = discountAmount,
+                discountLabel = discountLabel,
+                taxAmount = taxAmount,
+                totalAmount = totalAmount,
+                totalCost = totalCost,
+                cashReceived = cashReceived,
+                changeAmount = changeAmount,
+                createdAtMs = effectiveNowMs
+            )
+        return CheckoutOutcome(record = record, queuedOffline = true)
+    }
+
+    private fun buildFallbackTransactionRecord(
+        id: String,
+        uid: String,
+        receiptNum: String,
+        cashierName: String,
+        orderType: OrderType,
+        tableNumber: String,
+        paymentMethod: PaymentMethod,
+        cartItems: List<CartItem>,
+        subtotal: Long,
+        discountAmount: Long,
+        discountLabel: String,
+        taxAmount: Long,
+        totalAmount: Long,
+        totalCost: Long,
+        cashReceived: Long,
+        changeAmount: Long,
+        createdAtMs: Long
+    ): TransactionRecord = TransactionRecord(
+        id = id,
+        userId = uid,
+        receiptNumber = receiptNum,
+        cashierName = cashierName,
+        orderType = orderType.label,
+        tableNumber = tableNumber,
+        paymentMethod = paymentMethod.label,
+        items = cartItems.map { item ->
+            TransactionLineItem(
+                menuId = item.menu.id,
+                name = item.menu.name,
+                quantity = item.quantity.toLong(),
+                unitPrice = item.menu.sellingPrice,
+                unitCost = item.menu.costPrice,
+                note = item.note.take(100)
+            )
+        },
+        subtotal = subtotal,
+        discountAmount = discountAmount,
+        discountLabel = discountLabel,
+        taxAmount = taxAmount,
+        totalAmount = totalAmount,
+        totalCost = totalCost,
+        cashReceived = cashReceived,
+        changeAmount = changeAmount,
+        createdAt = Timestamp(Date(createdAtMs))
+    )
+
+    override suspend fun upsertMenuItem(
         userId: String,
         existingId: String?,
         name: String,
@@ -707,7 +1026,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun deleteMenuItem(userId: String, menuId: String): Result<Unit> {
+    override suspend fun deleteMenuItem(userId: String, menuId: String): Result<Unit> {
         val docRef = userRoot(userId).collection("menus").document(menuId)
         return try {
             val uid = requireUserId()
@@ -722,7 +1041,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun deleteTransaction(userId: String, transactionId: String): Result<Unit> {
+    override suspend fun deleteTransaction(userId: String, transactionId: String): Result<Unit> {
         val cleanId = transactionId.trim()
         require(cleanId.isNotEmpty() && cleanId.length <= 128 && !cleanId.contains('/')) {
             "ID transaksi tidak valid."
@@ -741,7 +1060,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun deleteTransactionsBulk(userId: String, transactionIds: List<String>): Result<Int> {
+    override suspend fun deleteTransactionsBulk(userId: String, transactionIds: List<String>): Result<Int> {
         val cleanIds = transactionIds
             .map { it.trim() }
             .filter { it.isNotEmpty() && it.length <= 128 && !it.contains('/') }
@@ -768,7 +1087,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun addExpense(
+    override suspend fun addExpense(
         userId: String,
         title: String,
         category: String,
@@ -802,7 +1121,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun deleteExpense(userId: String, expenseId: String): Result<Unit> {
+    override suspend fun deleteExpense(userId: String, expenseId: String): Result<Unit> {
         val docRef = userRoot(userId).collection("expenses").document(expenseId)
         return try {
             val uid = requireUserId()
@@ -817,7 +1136,7 @@ class CigaraRepository(
         }
     }
 
-    suspend fun updateStoreSettings(
+    override suspend fun updateStoreSettings(
         userId: String,
         storeName: String,
         storeAddress: String,
@@ -864,7 +1183,7 @@ class CigaraRepository(
     /**
      * Redeems a single-use activation code atomically using Firestore Transaction + Server Time.
      */
-    suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long> {
+    override suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long> {
         val code = rawCode.trim().uppercase(Locale.US)
         val voucherRef = userRoot(userId).collection("vouchers").document(code)
         val subRef = userRoot(userId).collection("subscription").document("current")
@@ -1050,7 +1369,7 @@ class CigaraRepository(
 
     suspend fun adminGenerateVoucher(targetUserId: String, customCode: String, durationDays: Long): Result<String> {
         val code = customCode.trim().uppercase(Locale.US).ifBlank {
-            "CGR-2026-${UUID.randomUUID().toString().take(4).uppercase()}"
+            CigaraVoucherCodec.generateToken(durationDays)
         }
         val docRef = userRoot(targetUserId).collection("vouchers").document(code)
         return try {
@@ -1108,5 +1427,139 @@ class CigaraRepository(
             handleFirestoreError(e, OperationType.UPDATE, subRef.path)
             Result.failure(e)
         }
+    }
+
+    suspend fun exportAllDatabaseBackupCsv(
+        tenants: List<TenantProfile>,
+        fallbackStoreName: String
+    ): Result<DatabaseBackupResult> {
+        return try {
+            val uid = requireUserId()
+            requireAdmin()
+
+            val targetStores = if (tenants.isNotEmpty()) {
+                tenants
+            } else {
+                listOf(
+                    TenantProfile(
+                        userId = uid,
+                        storeName = fallbackStoreName.ifBlank { "CIGARA - COFFEE AND EATERY" }
+                    )
+                )
+            }
+
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val fileStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+            val allMenus = mutableListOf<Pair<TenantProfile, MenuItem>>()
+            val allTransactions = mutableListOf<Pair<TenantProfile, TransactionRecord>>()
+
+            for (store in targetStores) {
+                val menuSnap = userRoot(store.userId)
+                    .collection("menus")
+                    .orderBy("name", Query.Direction.ASCENDING)
+                    .get(Source.DEFAULT)
+                    .await()
+                val storeMenus = menuSnap.toObjects(MenuItem::class.java, est)
+                storeMenus.forEach { allMenus += store to it }
+
+                val txSnap = userRoot(store.userId)
+                    .collection("transactions")
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .get(Source.DEFAULT)
+                    .await()
+                val storeTxs = txSnap.toObjects(TransactionRecord::class.java, est)
+                storeTxs.forEach { allTransactions += store to it }
+            }
+
+            val csv = buildString {
+                append('\uFEFF')
+                appendLine("# CIGARA POS DATABASE BACKUP")
+                appendLine("exported_at,total_stores,total_menus,total_transactions")
+                appendLine(
+                    listOf(
+                        isoFormat.format(Date()),
+                        targetStores.size.toString(),
+                        allMenus.size.toString(),
+                        allTransactions.size.toString()
+                    ).joinToString(",") { csvEscape(it) }
+                )
+                appendLine()
+                appendLine("# MENU DATA")
+                appendLine("store_name,store_user_id,menu_id,name,category,cost_price,selling_price,stock,available,image_uri,updated_at")
+                for ((store, menu) in allMenus) {
+                    val updatedAtStr = menu.updatedAt?.toDate()?.let { isoFormat.format(it) } ?: ""
+                    appendLine(
+                        listOf(
+                            store.storeName,
+                            store.userId,
+                            menu.id,
+                            menu.name,
+                            menu.category,
+                            menu.costPrice.toString(),
+                            menu.sellingPrice.toString(),
+                            menu.stock.toString(),
+                            menu.available.toString(),
+                            menu.imageUri,
+                            updatedAtStr
+                        ).joinToString(",") { csvEscape(it) }
+                    )
+                }
+                appendLine()
+                appendLine("# TRANSACTION DATA")
+                appendLine("store_name,store_user_id,transaction_id,receipt_number,cashier_name,order_type,table_number,payment_method,subtotal,discount_label,discount_amount,tax_amount,total_amount,total_cost,cash_received,change_amount,items_summary,created_at")
+                for ((store, tx) in allTransactions) {
+                    val createdAtStr = tx.createdAt?.toDate()?.let { isoFormat.format(it) } ?: ""
+                    val itemsSummary = tx.items.joinToString("; ") { line ->
+                        val noteSuffix = if (line.note.isNotBlank()) " [${line.note}]" else ""
+                        "${line.quantity}x ${line.name} (${line.unitPrice})$noteSuffix"
+                    }
+                    appendLine(
+                        listOf(
+                            store.storeName,
+                            store.userId,
+                            tx.id,
+                            tx.receiptNumber,
+                            tx.cashierName,
+                            tx.orderType,
+                            tx.tableNumber,
+                            tx.paymentMethod,
+                            tx.subtotal.toString(),
+                            tx.discountLabel,
+                            tx.discountAmount.toString(),
+                            tx.taxAmount.toString(),
+                            tx.totalAmount.toString(),
+                            tx.totalCost.toString(),
+                            tx.cashReceived.toString(),
+                            tx.changeAmount.toString(),
+                            itemsSummary,
+                            createdAtStr
+                        ).joinToString(",") { csvEscape(it) }
+                    )
+                }
+            }
+
+            Result.success(
+                DatabaseBackupResult(
+                    fileName = "cigara_pos_backup_$fileStamp.csv",
+                    csvContent = csv,
+                    menuCount = allMenus.size,
+                    transactionCount = allTransactions.size,
+                    storeCount = targetStores.size
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "users/*/backup")
+            Result.failure(e)
+        }
+    }
+
+    private fun csvEscape(raw: String): String {
+        val clean = raw.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+        val needsQuotes = clean.contains(',') || clean.contains('"') || clean.startsWith(' ') || clean.endsWith(' ')
+        return if (needsQuotes) "\"${clean.replace("\"", "\"\"")}\"" else clean
     }
 }

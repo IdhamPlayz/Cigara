@@ -3,11 +3,13 @@ package com.example.ui
 import android.app.Activity
 import android.content.Context
 import android.util.Log
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,21 +18,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Coffee
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,13 +58,21 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.PinConfig
+import com.example.data.PinPreferencesManager
+import com.example.ui.theme.BorderOutline
+import com.example.ui.theme.DangerRed
+import com.example.ui.theme.DangerRedSoft
 import com.example.ui.theme.ForestGreen
 import com.example.ui.theme.ForestGreenDark
 import com.example.ui.theme.ForestGreenLogo
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.RosePink
+import com.example.ui.theme.RosePinkSoft
 import com.example.ui.theme.SlateDark
+import com.example.ui.theme.SlateMuted
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -73,21 +87,42 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 @Composable
-fun AuthScreen(onAuthSuccess: () -> Unit) {
+fun AuthScreen(
+    onPinUnlocked: () -> Unit,
+    onAdminGoogleAuthSuccess: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    var isLoading by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val pinManager = remember(context) { PinPreferencesManager(context) }
+    val pinConfig by pinManager.observeCashierPinConfig()
+        .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = false))
 
-    LaunchedEffect(Unit) {
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = { /* Wait for interactive tap */ },
-            scope = scope
-        )
+    var isAdminLoading by remember { mutableStateOf(false) }
+    var adminErrorMessage by remember { mutableStateOf<String?>(null) }
+    var enteredPin by remember(pinConfig.pinLength) { mutableStateOf("") }
+    var pinErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isVerifyingPin by remember { mutableStateOf(false) }
+
+    fun submitPinDigit(digit: String) {
+        if (isAdminLoading || isVerifyingPin || enteredPin.length >= pinConfig.pinLength) return
+        pinErrorMessage = null
+        val updated = enteredPin + digit
+        enteredPin = updated
+        if (updated.length == pinConfig.pinLength) {
+            isVerifyingPin = true
+            scope.launch {
+                val ok = pinManager.verifyCashierPin(updated)
+                isVerifyingPin = false
+                if (ok) {
+                    enteredPin = ""
+                    onPinUnlocked()
+                } else {
+                    enteredPin = ""
+                    pinErrorMessage = "PIN salah. Silakan coba lagi."
+                }
+            }
+        }
     }
 
     Box(
@@ -99,140 +134,270 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
                 )
             )
             .safeDrawingPadding()
-            .padding(24.dp),
+            .padding(horizontal = 18.dp, vertical = 14.dp),
         contentAlignment = Alignment.Center
     ) {
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 460.dp),
+                .widthIn(max = 440.dp),
             shape = RoundedCornerShape(28.dp),
             colors = CardDefaults.cardColors(containerColor = PureWhite),
             elevation = CardDefaults.cardElevation(defaultElevation = 12.dp)
         ) {
             Column(
-                modifier = Modifier.padding(28.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 22.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(120.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(ForestGreenLogo),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.cigara_logo),
-                        contentDescription = "Logo Cigara Coffee and Eatery",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "CIGARA POS",
-                        style = MaterialTheme.typography.displaySmall,
-                        color = ForestGreen
-                    )
-                    Text(
-                        text = "COFFEE AND EATERY",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                Text(
-                    text = "Sistem Kasir Modern, Manajemen Stok HPP, Laporan Laba Bersih & Kontrol Langganan Cloud.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
-
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(14.dp),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(62.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(ForestGreenLogo),
+                        contentAlignment = Alignment.Center
                     ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.cigara_logo),
+                            contentDescription = "Logo Cigara Coffee and Eatery",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Termasuk Masa Percobaan 7 Hari Gratis",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = ForestGreenDark
+                            text = "CIGARA POS",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = ForestGreen
                         )
                         Text(
-                            text = "Masuk dengan akun Google Anda untuk menyinkronkan menu, transaksi kasir, struk thermal, dan status lisensi toko secara aman.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ForestGreenDark
+                            text = "COFFEE AND EATERY",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Masuk Kasir dengan PIN • Admin via Google",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SlateMuted
                         )
                     }
                 }
 
-                if (errorMessage != null) {
+                HorizontalDivider(color = BorderOutline)
+
+                // Primary Entry: Cashier PIN straight to POS Dashboard
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Masuk Dashboard Kasir",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = ForestGreenDark
+                    )
+
+                    if (!pinConfig.isLoaded) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            color = ForestGreen
+                        )
+                    } else if (!pinConfig.isEnabled) {
+                        Text(
+                            text = "Kunci PIN sedang nonaktif di Pengaturan.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateMuted,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = onPinUnlocked,
+                            enabled = !isAdminLoading,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ForestGreen,
+                                contentColor = PureWhite
+                            ),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .testTag("direct_cashier_enter_button")
+                        ) {
+                            Icon(Icons.Rounded.PointOfSale, contentDescription = null)
+                            Spacer(modifier = Modifier.size(8.dp))
+                            Text(
+                                text = "Masuk Langsung ke Dashboard",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Masukkan ${pinConfig.pinLength} digit PIN untuk langsung buka kasir",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateDark,
+                            textAlign = TextAlign.Center
+                        )
+
+                        if (pinConfig.isDefaultPin) {
+                            Surface(
+                                color = RosePinkSoft,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, RosePink.copy(alpha = 0.6f))
+                            ) {
+                                Text(
+                                    text = "PIN awal: 1234 • Dapat diubah di Pengaturan",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SlateDark,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        PinDotsIndicator(
+                            pinLength = pinConfig.pinLength,
+                            enteredLength = enteredPin.length,
+                            hasError = pinErrorMessage != null,
+                            modifier = Modifier
+                                .padding(vertical = 2.dp)
+                                .testTag("auth_pin_dots_row")
+                        )
+
+                        if (pinErrorMessage != null) {
+                            Surface(
+                                color = DangerRedSoft,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("auth_pin_error_text")
+                            ) {
+                                Text(
+                                    text = pinErrorMessage.orEmpty(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = DangerRed,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        PinNumericKeypad(
+                            enabled = !isAdminLoading && !isVerifyingPin,
+                            hasInput = enteredPin.isNotEmpty(),
+                            onDigitClick = { digit -> submitPinDigit(digit) },
+                            onClearClick = {
+                                enteredPin = ""
+                                pinErrorMessage = null
+                            },
+                            onBackspaceClick = {
+                                if (enteredPin.isNotEmpty()) {
+                                    enteredPin = enteredPin.dropLast(1)
+                                    pinErrorMessage = null
+                                }
+                            },
+                            keyHeight = 50.dp,
+                            tagPrefix = "auth_pin"
+                        )
+                    }
+                }
+
+                // Separated Admin Login section via Google
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderOutline)
+                    Text(
+                        text = "khusus login admin",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SlateMuted,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderOutline)
+                }
+
+                if (adminErrorMessage != null) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = errorMessage.orEmpty(),
+                            text = adminErrorMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(12.dp)
+                            modifier = Modifier.padding(10.dp)
                         )
                     }
                 }
 
-                Button(
+                OutlinedButton(
                     onClick = {
-                        errorMessage = null
-                        isLoading = true
+                        adminErrorMessage = null
+                        isAdminLoading = true
                         onGoogleSignInClicked(
                             context = context,
                             credentialManager = credentialManager,
                             onAuthSuccess = {
-                                isLoading = false
-                                onAuthSuccess()
+                                isAdminLoading = false
+                                onAdminGoogleAuthSuccess()
                             },
                             onAuthError = { msg ->
-                                isLoading = false
-                                errorMessage = msg
+                                isAdminLoading = false
+                                adminErrorMessage = msg
                             },
                             scope = scope,
-                            onAuthCancelled = { isLoading = false }
+                            onAuthCancelled = { isAdminLoading = false }
                         )
                     },
-                    enabled = !isLoading,
+                    enabled = !isAdminLoading && !isVerifyingPin,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(50.dp)
                         .testTag("google_sign_in_button"),
                     shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = RosePink,
-                        contentColor = SlateDark
+                    border = BorderStroke(1.25.dp, ForestGreen),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = ForestGreenDark
                     )
                 ) {
-                    if (isLoading) {
+                    if (isAdminLoading) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
-                            color = ForestGreenDark,
+                            modifier = Modifier.size(20.dp),
+                            color = ForestGreen,
                             strokeWidth = 2.5.dp
+                        )
+                        Spacer(modifier = Modifier.size(10.dp))
+                        Text(
+                            text = "Memverifikasi Akun Admin...",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.Coffee,
+                            imageVector = Icons.Rounded.AdminPanelSettings,
                             contentDescription = null,
+                            tint = ForestGreen,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.size(10.dp))
                         Text(
-                            text = "Masuk dengan Google",
+                            text = "Login Admin (Google)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -247,7 +412,7 @@ fun AuthScreen(onAuthSuccess: () -> Unit) {
 
 @Composable
 private fun RowWithSecurityBadge() {
-    androidx.compose.foundation.layout.Row(
+    Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -258,7 +423,7 @@ private fun RowWithSecurityBadge() {
             modifier = Modifier.size(14.dp)
         )
         Text(
-            text = "Validasi lisensi terenkripsi waktu server",
+            text = "PIN kasir terpisah • Akun Google khusus panel Admin",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

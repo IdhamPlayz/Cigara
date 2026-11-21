@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Print
@@ -62,12 +63,15 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.SlateDark
 import com.example.ui.theme.SlateMuted
+import com.example.ui.theme.WarningAmber
+import com.example.ui.theme.WarningAmberSoft
 
 private const val MILLIS_PER_DAY = 24L * 60L * 60L * 1000L
 
 @Composable
 fun HistoryScreen(
     transactionsState: UiState<List<TransactionRecord>>,
+    pendingTransactionIds: Set<String> = emptySet(),
     isBusy: Boolean = false,
     onReprintReceipt: (TransactionRecord) -> Unit,
     onDeleteTransaction: (String) -> Unit,
@@ -97,15 +101,18 @@ fun HistoryScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     color = ForestGreen
                 )
-                val subtitle = if (allTransactions.isNotEmpty()) {
-                    "${allTransactions.size} struk tersimpan • Cetak ulang atau hapus"
-                } else {
-                    "Cetak ulang & kelola riwayat struk"
+                val pendingCount = pendingTransactionIds.size
+                val subtitle = when {
+                    pendingCount > 0 && allTransactions.isNotEmpty() ->
+                        "${allTransactions.size} struk tersimpan • $pendingCount menunggu sync"
+                    allTransactions.isNotEmpty() ->
+                        "${allTransactions.size} struk tersimpan • Cetak ulang atau hapus"
+                    else -> "Cetak ulang & kelola riwayat struk"
                 }
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = SlateMuted
+                    color = if (pendingCount > 0) WarningAmber else SlateMuted
                 )
             }
             if (allTransactions.isNotEmpty()) {
@@ -211,17 +218,48 @@ fun HistoryScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.width(8.dp))
-                                        Surface(
-                                            color = ForestGreenSoft,
-                                            shape = RoundedCornerShape(10.dp)
+                                        Column(
+                                            horizontalAlignment = Alignment.End,
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            Text(
-                                                text = tx.paymentMethod,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = ForestGreen,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                            )
+                                            Surface(
+                                                color = ForestGreenSoft,
+                                                shape = RoundedCornerShape(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = tx.paymentMethod,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = ForestGreen,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            if (tx.id in pendingTransactionIds) {
+                                                Surface(
+                                                    color = WarningAmberSoft,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.testTag("pending_sync_badge_${tx.id}")
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CloudUpload,
+                                                            contentDescription = "Menunggu sinkronisasi",
+                                                            tint = WarningAmber,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Text(
+                                                            text = "Menunggu Sync",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = SlateDark,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
 

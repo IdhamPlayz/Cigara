@@ -194,8 +194,8 @@ service cloud.firestore {
     }
 
     match /users/{userId}/menus/{menuId} {
-      allow get: if isOwner(userId) && isValidId(menuId);
-      allow list: if isOwner(userId);
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(menuId);
+      allow list: if isOwner(userId) || isAdmin();
       allow create: if isOwner(userId) &&
                        isValidId(menuId) &&
                        isValidMenuItem(incoming(), userId) &&
@@ -214,8 +214,8 @@ service cloud.firestore {
     }
 
     match /users/{userId}/transactions/{transactionId} {
-      allow get: if isOwner(userId) && isValidId(transactionId);
-      allow list: if isOwner(userId);
+      allow get: if (isOwner(userId) || isAdmin()) && isValidId(transactionId);
+      allow list: if isOwner(userId) || isAdmin();
       allow create: if isOwner(userId) &&
                        isValidId(transactionId) &&
                        isValidTransaction(incoming(), userId) &&

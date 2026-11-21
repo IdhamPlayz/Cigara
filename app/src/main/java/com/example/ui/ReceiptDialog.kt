@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material3.Button
@@ -65,6 +66,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.RosePink
 import com.example.ui.theme.SlateDark
+import com.example.ui.theme.WarningAmber
+import com.example.ui.theme.WarningAmberSoft
 import com.example.util.ReceiptPrinter
 import com.example.util.ThermalWidth
 
@@ -72,6 +75,8 @@ import com.example.util.ThermalWidth
 fun ThermalReceiptDialog(
     transaction: TransactionRecord,
     settings: StoreSettings,
+    isTestReceipt: Boolean = false,
+    isPendingSync: Boolean = false,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -118,12 +123,42 @@ fun ThermalReceiptDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Pratinjau Struk Thermal",
+                        text = if (isTestReceipt) "Uji Cetak Struk Thermal" else "Pratinjau Struk Thermal",
                         style = MaterialTheme.typography.titleLarge,
                         color = ForestGreen
                     )
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Tutup struk")
+                    }
+                }
+
+                if (isPendingSync && !isTestReceipt) {
+                    Surface(
+                        color = WarningAmberSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                            .testTag("receipt_pending_sync_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudUpload,
+                                contentDescription = "Menunggu sinkronisasi",
+                                tint = WarningAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Tersimpan offline • Menunggu sinkronisasi ke Firebase",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SlateDark,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
 
@@ -167,6 +202,17 @@ fun ThermalReceiptDialog(
                             .padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        if (isTestReceipt) {
+                            Text(
+                                text = "*** UJI PRINTER THERMAL ***",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = fontSize,
+                                color = Color.Black,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                         Image(
                             painter = painterResource(id = R.drawable.cigara_logo),
                             contentDescription = "Logo Struk Cigara",

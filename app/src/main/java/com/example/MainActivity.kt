@@ -26,11 +26,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Assessment
+import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.RestaurantMenu
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,6 +45,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -58,6 +62,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +89,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.CigaraRepository
+import com.example.data.FirestoreProvider
+import com.example.data.LocalPosRepository
+import com.example.data.NetworkMonitor
+import com.example.data.PinConfig
+import com.example.data.PinPreferencesManager
 import com.example.ui.AuthScreen
 import com.example.ui.HistoryScreen
 import com.example.ui.MenuManagementScreen
@@ -97,6 +107,7 @@ import com.example.ui.signOutCigara
 import com.example.ui.theme.CigaraPosTheme
 import com.example.ui.theme.ForestGreen
 import com.example.ui.theme.ForestGreenLogo
+import com.example.ui.theme.ForestGreenSoft
 import com.example.ui.theme.PureWhite
 import com.example.ui.theme.RosePink
 import com.example.ui.theme.RosePinkSoft
@@ -108,10 +119,10 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 
 const val ROUTE_POS = "pos"
 const val ROUTE_MENUS = "menus"
@@ -155,14 +166,36 @@ class MainActivity : ComponentActivity() {
 fun CigaraAppRoot(auth: FirebaseAuth = Firebase.auth) {
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
     val user = currentUser
+    var isPinCashierUnlocked by rememberSaveable { mutableStateOf(false) }
 
-    if (user == null) {
-        AuthScreen(onAuthSuccess = { /* AuthStateListener drives transition */ })
-    } else {
-        key(user.uid) {
-            CigaraAuthenticatedShell(
-                currentUserId = user.uid,
-                userEmail = user.email.orEmpty()
+    when {
+        user != null -> {
+            LaunchedEffect(user.uid) {
+                isPinCashierUnlocked = false
+            }
+            key(user.uid) {
+                CigaraAuthenticatedShell(
+                    currentUserId = user.uid,
+                    userEmail = user.email.orEmpty(),
+                    isLocalPinMode = false,
+                    onExitLocalPinMode = {}
+                )
+            }
+        }
+        isPinCashierUnlocked -> {
+            key(LocalPosRepository.LOCAL_CASHIER_ID) {
+                CigaraAuthenticatedShell(
+                    currentUserId = LocalPosRepository.LOCAL_CASHIER_ID,
+                    userEmail = "",
+                    isLocalPinMode = true,
+                    onExitLocalPinMode = { isPinCashierUnlocked = false }
+                )
+            }
+        }
+        else -> {
+            AuthScreen(
+                onPinUnlocked = { isPinCashierUnlocked = true },
+                onAdminGoogleAuthSuccess = { /* AuthStateListener drives transition */ }
             )
         }
     }
@@ -172,21 +205,35 @@ fun CigaraAppRoot(auth: FirebaseAuth = Firebase.auth) {
 @Composable
 private fun CigaraAuthenticatedShell(
     currentUserId: String,
-    userEmail: String
+    userEmail: String,
+    isLocalPinMode: Boolean,
+    onExitLocalPinMode: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
-    val isAdmin = remember(userEmail) { CigaraRepository.isAdminEmail(userEmail) }
+    val isAdmin = remember(userEmail, isLocalPinMode) {
+        !isLocalPinMode && CigaraRepository.isAdminEmail(userEmail)
+    }
 
     val viewModel: PosViewModel = viewModel(
-        key = "${currentUserId}_$isAdmin",
+        key = "${currentUserId}_${isAdmin}_$isLocalPinMode",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                val dbId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(dbId)
-                PosViewModel(CigaraRepository(db), currentUserId, isAdmin)
+                val networkMonitor = NetworkMonitor(app)
+                val dataSource = if (isLocalPinMode) {
+                    LocalPosRepository(app)
+                } else {
+                    CigaraRepository(FirestoreProvider.getDatabase(app))
+                }
+                PosViewModel(
+                    repository = dataSource,
+                    currentUserId = currentUserId,
+                    isAdminAccount = isAdmin,
+                    networkMonitor = networkMonitor,
+                    isLocalPinMode = isLocalPinMode
+                )
             }
         }
     )
@@ -236,10 +283,15 @@ private fun CigaraAuthenticatedShell(
     val filteredTransactions by viewModel.filteredTransactions.collectAsStateWithLifecycle()
     val filteredExpenses by viewModel.filteredExpenses.collectAsStateWithLifecycle()
     val financialSummary by viewModel.financialSummary.collectAsStateWithLifecycle()
+    val last7DaysSalesVolume by viewModel.last7DaysSalesVolume.collectAsStateWithLifecycle()
 
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val pendingTransactionIds by viewModel.pendingTransactionIds.collectAsStateWithLifecycle()
+    val pendingSyncCount by viewModel.pendingSyncCount.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val activeReceipt by viewModel.activeReceipt.collectAsStateWithLifecycle()
+    val activeReceiptPendingSync by viewModel.activeReceiptPendingSync.collectAsStateWithLifecycle()
 
     var showManualRenewalSheet by remember { mutableStateOf(false) }
     var showAdminPosPreview by remember { mutableStateOf(false) }
@@ -248,6 +300,11 @@ private fun CigaraAuthenticatedShell(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_POS
 
+    val pinManager = remember(context) { PinPreferencesManager(context) }
+    val cashierPinConfig by pinManager.observeCashierPinConfig()
+        .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = true))
+    var pinFeedbackMessage by remember { mutableStateOf<String?>(null) }
+
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusMessage) {
         statusMessage?.let { msg ->
@@ -255,12 +312,19 @@ private fun CigaraAuthenticatedShell(
             viewModel.clearStatusMessage()
         }
     }
+    LaunchedEffect(pinFeedbackMessage) {
+        pinFeedbackMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            pinFeedbackMessage = null
+        }
+    }
 
-    if (!isAdmin && !subSummary.isReady) {
+    if (!isLocalPinMode && !isAdmin && !subSummary.isReady) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(ForestGreenLogo),
+                .background(ForestGreenLogo)
+                .padding(24.dp),
             contentAlignment = Alignment.Center
         ) {
             Column(
@@ -277,10 +341,37 @@ private fun CigaraAuthenticatedShell(
                 )
                 CircularProgressIndicator(color = RosePink)
                 Text(
-                    text = "Memverifikasi lisensi server Cigara...",
+                    text = if (isOnline) {
+                        "Memverifikasi lisensi server Cigara..."
+                    } else {
+                        "Memuat data offline Cigara..."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = PureWhite
                 )
+                if (!isOnline || statusMessage != null) {
+                    statusMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RosePinkSoft
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { viewModel.initializeAndSyncServerClock() },
+                            colors = ButtonDefaults.buttonColors(containerColor = RosePink, contentColor = SlateDark)
+                        ) {
+                            Text("Coba Lagi", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { signOutCigara(credentialManager, scope) },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = PureWhite)
+                        ) {
+                            Text("Keluar")
+                        }
+                    }
+                }
             }
         }
         return
@@ -314,7 +405,9 @@ private fun CigaraAuthenticatedShell(
                     onSetExpiryMs = viewModel::adminSetExpiry,
                     onToggleLock = viewModel::adminSetLocked,
                     onGenerateVoucher = viewModel::adminCreateVoucher,
-                    onUpdateBillingConfig = viewModel::adminUpdateBilling
+                    onUpdateBillingConfig = viewModel::adminUpdateBilling,
+                    onDownloadBackup = viewModel::exportDatabaseBackup,
+                    onBackupFeedback = viewModel::notifyBackupResult
                 )
             }
         }
@@ -362,8 +455,11 @@ private fun CigaraAuthenticatedShell(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = if (isAdmin) "Mode Kasir Admin • ${settings.cashierName}"
-                                            else "Aktif ${subSummary.remainingDays} hari • ${settings.cashierName}",
+                                            text = when {
+                                                isLocalPinMode -> "Mode Kasir PIN • ${settings.cashierName}"
+                                                isAdmin -> "Mode Kasir Admin • ${settings.cashierName}"
+                                                else -> "Aktif ${subSummary.remainingDays} hari • ${settings.cashierName}"
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = RosePinkSoft
                                         )
@@ -488,7 +584,62 @@ private fun CigaraAuthenticatedShell(
                     }
 
                     Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        // H-5 Subscription Warning Banner (Client users only)
+                        // Offline & Pending Sync Status Banner (Google cloud mode only)
+                        if (!isLocalPinMode && (!isOnline || pendingSyncCount > 0)) {
+                            val bannerColor = if (!isOnline) WarningAmberSoft else ForestGreenSoft
+                            val iconTint = if (!isOnline) WarningAmber else ForestGreen
+                            val bannerIcon = if (!isOnline) Icons.Rounded.CloudOff else Icons.Rounded.CloudSync
+                            val bannerText = when {
+                                !isOnline && pendingSyncCount > 0 ->
+                                    "Mode Offline • $pendingSyncCount transaksi antri lokal & otomatis tersinkron"
+                                !isOnline ->
+                                    "Mode Offline • Transaksi disimpan lokal & otomatis tersinkron"
+                                else ->
+                                    "Menyinkronkan $pendingSyncCount transaksi offline ke Firebase..."
+                            }
+                            Surface(
+                                color = bannerColor,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("offline_sync_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = bannerIcon,
+                                            contentDescription = if (!isOnline) "Mode offline" else "Menyinkronkan",
+                                            tint = iconTint,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = bannerText,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = SlateDark,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    if (isOnline && pendingSyncCount > 0) {
+                                        TextButton(
+                                            onClick = { viewModel.syncPendingWritesAndRefresh() },
+                                            colors = ButtonDefaults.textButtonColors(contentColor = ForestGreen),
+                                            modifier = Modifier.testTag("sync_now_button")
+                                        ) {
+                                            Text("Sinkronkan", fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // H-5 Subscription Warning Banner
                         if (!isAdmin && subSummary.isHMinus5Warning) {
                             Surface(
                                 color = WarningAmberSoft,
@@ -531,6 +682,7 @@ private fun CigaraAuthenticatedShell(
                             composable(ROUTE_POS) {
                                 PosScreen(
                                     menusState = menusState,
+                                    last7DaysStats = last7DaysSalesVolume,
                                     selectedCategory = selectedCategory,
                                     searchQuery = searchQuery,
                                     cartItems = cartItems,
@@ -568,6 +720,7 @@ private fun CigaraAuthenticatedShell(
                                 ReportsScreen(
                                     period = reportPeriod,
                                     summary = financialSummary,
+                                    last7DaysVolume = last7DaysSalesVolume,
                                     transactions = filteredTransactions,
                                     expenses = filteredExpenses,
                                     isBusy = isBusy,
@@ -581,6 +734,7 @@ private fun CigaraAuthenticatedShell(
                             composable(ROUTE_HISTORY) {
                                 HistoryScreen(
                                     transactionsState = transactionsState,
+                                    pendingTransactionIds = pendingTransactionIds,
                                     isBusy = isBusy,
                                     onReprintReceipt = viewModel::openReceiptPreview,
                                     onDeleteTransaction = viewModel::deleteTransaction,
@@ -594,10 +748,45 @@ private fun CigaraAuthenticatedShell(
                                     subscriptionSummary = subSummary,
                                     userEmail = userEmail,
                                     isBusy = isBusy,
+                                    isLocalPinMode = isLocalPinMode,
+                                    pinConfig = cashierPinConfig,
                                     onSaveSettings = viewModel::updateSettings,
+                                    onTogglePinEnabled = { enabled ->
+                                        scope.launch {
+                                            pinManager.setCashierPinEnabled(enabled)
+                                            pinFeedbackMessage = if (enabled) {
+                                                "Kunci PIN di tampilan awal diaktifkan."
+                                            } else {
+                                                "Kunci PIN di tampilan awal dinonaktifkan."
+                                            }
+                                        }
+                                    },
+                                    onChangePin = { currentPin, newPin, onDone ->
+                                        scope.launch {
+                                            pinManager.changeCashierPin(currentPin, newPin)
+                                                .onSuccess {
+                                                    onDone()
+                                                    pinFeedbackMessage = "PIN masuk berhasil diperbarui."
+                                                }
+                                                .onFailure { err ->
+                                                    pinFeedbackMessage = err.localizedMessage ?: "Gagal mengubah PIN."
+                                                }
+                                        }
+                                    },
+                                    onLockNow = {
+                                        if (isLocalPinMode) {
+                                            onExitLocalPinMode()
+                                        } else {
+                                            signOutCigara(credentialManager, scope)
+                                        }
+                                    },
                                     onOpenRenewalSheet = { showManualRenewalSheet = true },
                                     onSignOut = {
-                                        signOutCigara(credentialManager, scope)
+                                        if (isLocalPinMode) {
+                                            onExitLocalPinMode()
+                                        } else {
+                                            signOutCigara(credentialManager, scope)
+                                        }
                                     }
                                 )
                             }
@@ -607,7 +796,7 @@ private fun CigaraAuthenticatedShell(
             }
         }
 
-        // Non-dismissible Full Lock Screen when expired or suspended (Client users only)
+        // Non-dismissible Full Lock Screen when expired or suspended (or manual renewal modal from Settings)
         val sub = subSummary.status
         val shouldShowHardLock = !isAdmin && subSummary.isLockedOrExpired
         if (sub != null && (shouldShowHardLock || showManualRenewalSheet)) {
@@ -615,6 +804,7 @@ private fun CigaraAuthenticatedShell(
                 subscription = sub,
                 isDismissible = !shouldShowHardLock && showManualRenewalSheet,
                 isBusy = isBusy,
+                isLocalPinMode = isLocalPinMode,
                 onDismiss = { showManualRenewalSheet = false },
                 onRefreshClock = viewModel::refreshServerClock,
                 onRedeemVoucher = { code ->
@@ -624,7 +814,11 @@ private fun CigaraAuthenticatedShell(
                 },
                 onSignOut = {
                     showManualRenewalSheet = false
-                    signOutCigara(credentialManager, scope)
+                    if (isLocalPinMode) {
+                        onExitLocalPinMode()
+                    } else {
+                        signOutCigara(credentialManager, scope)
+                    }
                 }
             )
         }
@@ -634,6 +828,7 @@ private fun CigaraAuthenticatedShell(
             ThermalReceiptDialog(
                 transaction = receiptTx,
                 settings = settings,
+                isPendingSync = activeReceiptPendingSync || (receiptTx.id in pendingTransactionIds),
                 onDismiss = viewModel::dismissReceiptPreview
             )
         }

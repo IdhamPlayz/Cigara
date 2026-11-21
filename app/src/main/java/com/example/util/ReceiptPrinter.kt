@@ -77,7 +77,8 @@ object ReceiptPrinter {
         width: ThermalWidth
     ): PdfDocument {
         val pageWidth = width.pointsWidth
-        val estimatedHeight = 260 + (transaction.items.size * 34) + 120
+        val extraLines = settings.storeAddress.lines().size + settings.receiptFooter.lines().size
+        val estimatedHeight = 280 + (transaction.items.size * 36) + (extraLines * 14) + 120
         val pdf = PdfDocument()
         val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, estimatedHeight, 1).create()
         val page = pdf.startPage(pageInfo)
@@ -224,19 +225,23 @@ object ReceiptPrinter {
 
     private fun wrapText(text: String, paint: Paint, maxWidth: Float): List<String> {
         if (text.isBlank()) return emptyList()
-        val words = text.split(" ")
         val lines = mutableListOf<String>()
-        var current = ""
-        for (w in words) {
-            val candidate = if (current.isEmpty()) w else "$current $w"
-            if (paint.measureText(candidate) <= maxWidth) {
-                current = candidate
-            } else {
-                if (current.isNotEmpty()) lines.add(current)
-                current = w
+        for (paragraph in text.lines()) {
+            val trimmedPara = paragraph.trim()
+            if (trimmedPara.isEmpty()) continue
+            val words = trimmedPara.split(Regex("\\s+"))
+            var current = ""
+            for (w in words) {
+                val candidate = if (current.isEmpty()) w else "$current $w"
+                if (paint.measureText(candidate) <= maxWidth) {
+                    current = candidate
+                } else {
+                    if (current.isNotEmpty()) lines.add(current)
+                    current = w
+                }
             }
+            if (current.isNotEmpty()) lines.add(current)
         }
-        if (current.isNotEmpty()) lines.add(current)
         return lines
     }
 

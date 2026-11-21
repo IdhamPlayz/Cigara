@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Coffee
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,13 +64,18 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.minimumInteractiveComponentSize
 import coil.compose.AsyncImage
 import com.example.model.Formatters
+import com.example.model.LOW_STOCK_THRESHOLD
 import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.UiState
+import com.example.model.isLowStock
+import com.example.model.isOutOfStock
 import com.example.ui.theme.BorderOutline
 import com.example.ui.theme.DangerRed
+import com.example.ui.theme.DangerRedSoft
 import com.example.ui.theme.ForestGreen
 import com.example.ui.theme.ForestGreenSoft
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -142,16 +148,64 @@ fun MenuManagementScreen(
                     Text(menusState.message, color = DangerRed)
                 }
                 is UiState.Success -> {
+                    val lowStockCount = remember(menusState.data) {
+                        menusState.data.count { it.isLowStock() }
+                    }
+                    val outOfStockCount = remember(menusState.data) {
+                        menusState.data.count { it.isOutOfStock() }
+                    }
+                    if (lowStockCount > 0 || outOfStockCount > 0) {
+                        Surface(
+                            color = DangerRedSoft,
+                            shape = RoundedCornerShape(14.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, DangerRed.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .testTag("menu_low_stock_summary_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "Peringatan stok menipis",
+                                    tint = DangerRed,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                val alertParts = buildList {
+                                    if (lowStockCount > 0) add("$lowStockCount menu stok menipis (≤ $LOW_STOCK_THRESHOLD)")
+                                    if (outOfStockCount > 0) add("$outOfStockCount habis/nonaktif")
+                                }.joinToString(" • ")
+                                Text(
+                                    text = "Perhatian Stok: $alertParts",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = DangerRed,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
                     LazyColumn(
                         contentPadding = PaddingValues(bottom = 84.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(menusState.data, key = { it.id }) { menu ->
                             val margin = menu.sellingPrice - menu.costPrice
+                            val outOfStock = menu.isOutOfStock()
+                            val lowStock = menu.isLowStock()
+                            val hasStockWarning = outOfStock || lowStock
+
                             Card(
                                 shape = RoundedCornerShape(16.dp),
                                 colors = CardDefaults.cardColors(containerColor = PureWhite),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, BorderOutline)
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = if (hasStockWarning) 1.5.dp else 1.dp,
+                                    color = if (hasStockWarning) DangerRed.copy(alpha = 0.55f) else BorderOutline
+                                )
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -164,7 +218,7 @@ fun MenuManagementScreen(
                                         modifier = Modifier
                                             .size(64.dp)
                                             .clip(RoundedCornerShape(12.dp))
-                                            .background(ForestGreenSoft),
+                                            .background(if (hasStockWarning) DangerRedSoft else ForestGreenSoft),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (menu.imageUri.isNotBlank()) {
@@ -175,21 +229,68 @@ fun MenuManagementScreen(
                                                 modifier = Modifier.fillMaxSize()
                                             )
                                         } else {
-                                            Icon(Icons.Rounded.Coffee, contentDescription = null, tint = ForestGreen)
+                                            Icon(
+                                                Icons.Rounded.Coffee,
+                                                contentDescription = null,
+                                                tint = if (hasStockWarning) DangerRed else ForestGreen
+                                            )
                                         }
                                     }
 
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
                                         Text(
                                             text = menu.name,
                                             style = MaterialTheme.typography.titleMedium,
                                             color = SlateDark
                                         )
-                                        Text(
-                                            text = "${menu.category} • Stok: ${menu.stock}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = SlateMuted
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = "${menu.category} • Stok: ${menu.stock}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (hasStockWarning) DangerRed else SlateMuted,
+                                                fontWeight = if (hasStockWarning) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                            if (hasStockWarning) {
+                                                Surface(
+                                                    color = DangerRedSoft,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    border = androidx.compose.foundation.BorderStroke(
+                                                        1.dp,
+                                                        DangerRed.copy(alpha = 0.45f)
+                                                    ),
+                                                    modifier = Modifier.testTag("menu_low_stock_badge_${menu.id}")
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.WarningAmber,
+                                                            contentDescription = "Peringatan stok",
+                                                            tint = DangerRed,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                        Text(
+                                                            text = when {
+                                                                !menu.available -> "Nonaktif"
+                                                                menu.stock <= 0L -> "Habis"
+                                                                else -> "Stok Menipis"
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = DangerRed,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             Text(
                                                 text = "Jual: ${Formatters.rupiah(menu.sellingPrice)}",
@@ -208,13 +309,23 @@ fun MenuManagementScreen(
                                     }
 
                                     Row {
-                                        IconButton(onClick = {
-                                            editingMenu = menu
-                                            showFormDialog = true
-                                        }) {
+                                        IconButton(
+                                            onClick = {
+                                                editingMenu = menu
+                                                showFormDialog = true
+                                            },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("edit_menu_${menu.id}")
+                                        ) {
                                             Icon(Icons.Rounded.Edit, contentDescription = "Edit menu", tint = ForestGreen)
                                         }
-                                        IconButton(onClick = { deleteCandidate = menu }) {
+                                        IconButton(
+                                            onClick = { deleteCandidate = menu },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("delete_menu_${menu.id}")
+                                        ) {
                                             Icon(Icons.Rounded.Delete, contentDescription = "Hapus menu", tint = DangerRed)
                                         }
                                     }

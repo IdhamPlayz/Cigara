@@ -123,6 +123,13 @@ data class MenuItem(
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
+const val LOW_STOCK_THRESHOLD: Long = 5L
+
+fun MenuItem.isOutOfStock(): Boolean = !available || stock <= 0L
+
+fun MenuItem.isLowStock(threshold: Long = LOW_STOCK_THRESHOLD): Boolean =
+    available && stock in 1L..threshold
+
 @Keep
 @IgnoreExtraProperties
 data class TransactionLineItem(
@@ -225,6 +232,33 @@ data class DailyChartPoint(
     val profit: Long
 )
 
+data class DailySalesVolumePoint(
+    val label: String,
+    val fullDateLabel: String,
+    val itemsSold: Long,
+    val transactionCount: Int,
+    val revenue: Long
+)
+
+data class DatabaseBackupResult(
+    val fileName: String,
+    val csvContent: String,
+    val menuCount: Int,
+    val transactionCount: Int,
+    val storeCount: Int
+)
+
+data class TransactionFeed(
+    val transactions: List<TransactionRecord> = emptyList(),
+    val pendingWriteIds: Set<String> = emptySet(),
+    val isFromCache: Boolean = false
+)
+
+data class CheckoutOutcome(
+    val record: TransactionRecord,
+    val queuedOffline: Boolean
+)
+
 object Formatters {
     private val idrLocale: Locale = Locale.forLanguageTag("id-ID")
     private val currencyFormat = NumberFormat.getNumberInstance(idrLocale)
@@ -246,6 +280,10 @@ object Formatters {
 
     fun shortDay(date: Date): String {
         return SimpleDateFormat("dd/MM", idrLocale).format(date)
+    }
+
+    fun dayWithWeekday(date: Date): String {
+        return SimpleDateFormat("EEE, dd MMM", idrLocale).format(date)
     }
 
     fun receiptDateTime(timestamp: Timestamp?): String {

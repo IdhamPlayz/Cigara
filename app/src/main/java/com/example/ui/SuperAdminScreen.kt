@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,10 +29,12 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PointOfSale
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +57,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,11 +73,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.DatabaseBackupResult
 import com.example.model.Formatters
 import com.example.model.SubscriptionPayment
 import com.example.model.TenantProfile
 import com.example.model.UiState
 import com.example.model.VoucherToken
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.example.ui.theme.BorderOutline
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedSoft
@@ -107,10 +116,42 @@ fun AdminDashboardScreen(
     onSetExpiryMs: (Long) -> Unit,
     onToggleLock: (Boolean) -> Unit,
     onGenerateVoucher: (customCode: String, durationDays: Long) -> Unit,
-    onUpdateBillingConfig: (priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) -> Unit
+    onUpdateBillingConfig: (priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) -> Unit,
+    onDownloadBackup: (onReady: (DatabaseBackupResult) -> Unit) -> Unit,
+    onBackupFeedback: (String) -> Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val ioScope = rememberCoroutineScope()
+
+    var pendingBackup by remember { mutableStateOf<DatabaseBackupResult?>(null) }
+    var lastBackupSummary by remember { mutableStateOf<String?>(null) }
+
+    val saveCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        val backup = pendingBackup
+        pendingBackup = null
+        if (uri != null && backup != null) {
+            ioScope.launch {
+                val writeResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { stream ->
+                            stream.write(backup.csvContent.toByteArray(Charsets.UTF_8))
+                            stream.flush()
+                        } ?: error("Tidak dapat membuka lokasi file tujuan.")
+                    }
+                }
+                writeResult.onSuccess {
+                    val info = "Tersimpan: ${backup.menuCount} menu & ${backup.transactionCount} transaksi (${backup.storeCount} toko)"
+                    lastBackupSummary = info
+                    onBackupFeedback("Backup CSV berhasil disimpan ($info).")
+                }.onFailure { err ->
+                    onBackupFeedback(err.localizedMessage ?: "Gagal menyimpan file CSV backup.")
+                }
+            }
+        }
+    }
 
     val sub = subscriptionSummary.status
     val selectedUid = selectedTenant?.userId.orEmpty()
@@ -219,6 +260,73 @@ fun AdminDashboardScreen(
                             Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = "Keluar", modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Keluar")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Database Backup Card (CSV Export)
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = PureWhite),
+                border = BorderStroke(1.dp, BorderOutline)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Storage, contentDescription = null, tint = ForestGreen)
+                        Text("Database Backup (CSV)", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
+                    }
+                    Text(
+                        text = "Ekspor seluruh data menu dan riwayat transaksi saat ini ke file CSV lokal untuk penyimpanan manual.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateMuted
+                    )
+                    Button(
+                        onClick = {
+                            onDownloadBackup { result ->
+                                pendingBackup = result
+                                saveCsvLauncher.launch(result.fileName)
+                            }
+                        },
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ForestGreen,
+                            contentColor = PureWhite
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("admin_download_backup_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "Download Database Backup",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Download Database Backup", fontWeight = FontWeight.Bold)
+                    }
+                    lastBackupSummary?.let { info ->
+                        Surface(
+                            color = ForestGreenSoft,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = info,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ForestGreenDark,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }
@@ -425,7 +533,7 @@ fun AdminDashboardScreen(
                                     .weight(1f)
                                     .testTag("admin_plus_30_button")
                             ) {
-                                Text("+30 Hari")
+                                Text("+30 Hr")
                             }
                             Button(
                                 onClick = { onExtendDays(90L) },
@@ -435,17 +543,30 @@ fun AdminDashboardScreen(
                                     .weight(1f)
                                     .testTag("admin_plus_90_button")
                             ) {
-                                Text("+90 Hari")
+                                Text("+90 Hr")
                             }
-                            OutlinedButton(
-                                onClick = { showDatePicker = true },
+                            Button(
+                                onClick = { onExtendDays(365L) },
                                 enabled = !isBusy,
-                                modifier = Modifier.weight(1f)
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("admin_plus_365_button")
                             ) {
-                                Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Tanggal")
+                                Text("+1 Thn")
                             }
+                        }
+
+                        OutlinedButton(
+                            onClick = { showDatePicker = true },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Atur Tanggal Jatuh Tempo Manual")
                         }
 
                         val isCurrentlyLocked = sub?.locked == true
@@ -490,12 +611,39 @@ fun AdminDashboardScreen(
                             Icon(Icons.Rounded.Key, contentDescription = null, tint = ForestGreen)
                             Text("Buat Kode Token untuk Klien Ini", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
                         }
+                        Text(
+                            text = "Biarkan kode kosong untuk membuat token otomatis yang juga bisa diaktifkan di perangkat Kasir Mode PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateMuted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "30" to "1 Bln (30 Hr)",
+                                "90" to "3 Bln (90 Hr)",
+                                "365" to "1 Thn (365 Hr)"
+                            ).forEach { (days, label) ->
+                                val isSelected = voucherDaysText == days
+                                OutlinedButton(
+                                    onClick = { voucherDaysText = days },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (isSelected) ForestGreenSoft else PureWhite,
+                                        contentColor = ForestGreen
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = customVoucherCode,
                                 onValueChange = { customVoucherCode = it.uppercase() },
                                 label = { Text("Kode (Kosong = Acak)") },
-                                placeholder = { Text("CGR-2026-VIP") },
+                                placeholder = { Text("Otomatis CGR-...") },
                                 singleLine = true,
                                 modifier = Modifier.weight(1.4f)
                             )

@@ -205,10 +205,23 @@ test("Email spoofing with unverified admin email is rejected; verified Admin can
     })
   );
 
-  // Verified Admin can list all stores and inspect/update Alice's subscription remotely
+  // Verified Admin can list all stores, inspect subscriptions, and read menus/transactions for backups
   await assertSucceeds(realAdminDb.collection("users").orderBy("updatedAt", "desc").get());
   await assertSucceeds(
     realAdminDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").get()
+  );
+  await assertSucceeds(
+    realAdminDb.collection("users").doc(ALICE_UID).collection("menus").get()
+  );
+  await assertSucceeds(
+    realAdminDb.collection("users").doc(ALICE_UID).collection("transactions").get()
+  );
+  // Spoofed unverified admin cannot read Alice's menus or transactions
+  await assertFails(
+    spoofedAdminDb.collection("users").doc(ALICE_UID).collection("menus").get()
+  );
+  await assertFails(
+    spoofedAdminDb.collection("users").doc(ALICE_UID).collection("transactions").get()
   );
   await assertSucceeds(
     realAdminDb

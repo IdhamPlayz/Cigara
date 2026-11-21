@@ -88,18 +88,28 @@ fun SubscriptionLockOverlay(
     subscription: SubscriptionStatus,
     isDismissible: Boolean,
     isBusy: Boolean,
+    isLocalPinMode: Boolean = false,
     onDismiss: () -> Unit,
     onRefreshClock: () -> Unit,
     onRedeemVoucher: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
-    var selectedPkg by remember { mutableIntStateOf(1) } // 1 = 1 bulan, 3 = 3 bulan
+    var selectedPkg by remember { mutableIntStateOf(1) } // 1 = 1 bulan, 3 = 3 bulan, 12 = 1 tahun
     var voucherCode by remember { mutableStateOf("") }
     var showZoomedQris by remember { mutableStateOf(false) }
 
-    val pkgLabel = if (selectedPkg == 3) "Paket 3 Bulan (+90 Hari)" else "Paket 1 Bulan (+30 Hari)"
-    val pkgAmount = if (selectedPkg == 3) subscription.priceQuarterly else subscription.priceMonthly
+    val priceYearly = if (subscription.priceMonthly > 0L) subscription.priceMonthly * 10L else 1_500_000L
+    val pkgLabel = when (selectedPkg) {
+        3 -> "Paket 3 Bulan (+90 Hari)"
+        12 -> "Paket 1 Tahun (+365 Hari)"
+        else -> "Paket 1 Bulan (+30 Hari)"
+    }
+    val pkgAmount = when (selectedPkg) {
+        3 -> subscription.priceQuarterly
+        12 -> priceYearly
+        else -> subscription.priceMonthly
+    }
 
     Box(
         modifier = Modifier
@@ -207,7 +217,7 @@ fun SubscriptionLockOverlay(
                     }
                 }
 
-                // Package Selection
+                // Package Selection (Bulanan, Triwulan, Tahunan)
                 Text("Pilih Paket Perpanjangan", style = MaterialTheme.typography.titleSmall, color = ForestGreen)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -234,6 +244,16 @@ fun SubscriptionLockOverlay(
                             .testTag("pkg_3_months")
                     )
                 }
+                PackageOptionCard(
+                    title = "1 Tahun",
+                    subtitle = "365 Hari Aktif • Hemat 2 Bulan!",
+                    price = Formatters.rupiah(priceYearly),
+                    selected = selectedPkg == 12,
+                    onClick = { selectedPkg = 12 },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pkg_1_year")
+                )
 
                 // Method 1: QRIS IDHAM STORE - SOFTWARE
                 Surface(
@@ -392,7 +412,7 @@ fun SubscriptionLockOverlay(
                             value = voucherCode,
                             onValueChange = { voucherCode = it.uppercase() },
                             label = { Text("Masukkan Kode Aktivasi") },
-                            placeholder = { Text("CGR-2026-PRO") },
+                            placeholder = { Text("CGR-30D-XXXX-XXXX") },
                             leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
                             singleLine = true,
                             modifier = Modifier
@@ -416,7 +436,7 @@ fun SubscriptionLockOverlay(
                     }
                 }
 
-                // Discreet account switch / sign-out button
+                // Discreet account switch / sign-out / lock button
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center
@@ -433,7 +453,7 @@ fun SubscriptionLockOverlay(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Keluar / Ganti Akun Google",
+                            text = if (isLocalPinMode) "Kunci / Kembali ke Layar PIN" else "Keluar / Ganti Akun Google",
                             style = MaterialTheme.typography.labelMedium,
                             color = SlateMuted
                         )

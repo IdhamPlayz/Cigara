@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.ShoppingBag
 import androidx.compose.material.icons.rounded.ShoppingCart
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -89,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.model.CartItem
+import com.example.model.DailySalesVolumePoint
 import com.example.model.DiscountMode
 import com.example.model.Formatters
 import com.example.model.MenuCategory
@@ -97,6 +100,8 @@ import com.example.model.OrderType
 import com.example.model.PaymentMethod
 import com.example.model.StoreSettings
 import com.example.model.UiState
+import com.example.model.isLowStock
+import com.example.model.isOutOfStock
 import com.example.ui.theme.BorderOutline
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DangerRedSoft
@@ -119,6 +124,7 @@ import com.example.viewmodel.CartTotals
 @Composable
 fun PosScreen(
     menusState: UiState<List<MenuItem>>,
+    last7DaysStats: List<DailySalesVolumePoint> = emptyList(),
     selectedCategory: MenuCategory,
     searchQuery: String,
     cartItems: List<CartItem>,
@@ -155,6 +161,7 @@ fun PosScreen(
                         .weight(1.35f)
                         .fillMaxHeight(),
                     menusState = menusState,
+                    last7DaysStats = last7DaysStats,
                     selectedCategory = selectedCategory,
                     searchQuery = searchQuery,
                     cartItems = cartItems,
@@ -196,6 +203,7 @@ fun PosScreen(
                 MenuCatalogPane(
                     modifier = Modifier.fillMaxSize(),
                     menusState = menusState,
+                    last7DaysStats = last7DaysStats,
                     selectedCategory = selectedCategory,
                     searchQuery = searchQuery,
                     cartItems = cartItems,
@@ -375,6 +383,7 @@ fun PosScreen(
 private fun MenuCatalogPane(
     modifier: Modifier = Modifier,
     menusState: UiState<List<MenuItem>>,
+    last7DaysStats: List<DailySalesVolumePoint>,
     selectedCategory: MenuCategory,
     searchQuery: String,
     cartItems: List<CartItem>,
@@ -453,27 +462,44 @@ private fun MenuCatalogPane(
                         catOk && queryOk
                     }
                 }
-                if (filtered.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(
-                                Icons.Rounded.LocalCafe,
-                                contentDescription = null,
-                                tint = SlateMuted,
-                                modifier = Modifier.size(44.dp)
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text("Menu tidak ditemukan", color = SlateMuted)
-                        }
-                    }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 158.dp),
-                        contentPadding = PaddingValues(bottom = bottomExtraPadding),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxSize()
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 158.dp),
+                    contentPadding = PaddingValues(bottom = bottomExtraPadding),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    item(
+                        key = "pos_daily_stats_header",
+                        span = { GridItemSpan(maxLineSpan) }
                     ) {
+                        PosDailyStatsCard(points = last7DaysStats)
+                    }
+
+                    if (filtered.isEmpty()) {
+                        item(
+                            key = "pos_empty_menu_state",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 40.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        Icons.Rounded.LocalCafe,
+                                        contentDescription = null,
+                                        tint = SlateMuted,
+                                        modifier = Modifier.size(44.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text("Menu tidak ditemukan", color = SlateMuted)
+                                }
+                            }
+                        }
+                    } else {
                         items(filtered, key = { it.id }) { menu ->
                             val qtyInCart = cartItems.firstOrNull { it.menu.id == menu.id }?.quantity ?: 0
                             MenuCatalogCard(
@@ -495,8 +521,8 @@ private fun MenuCatalogCard(
     qtyInCart: Int,
     onClick: () -> Unit
 ) {
-    val outOfStock = menu.stock <= 0L || !menu.available
-    val lowStock = menu.stock in 1L..5L
+    val outOfStock = menu.isOutOfStock()
+    val lowStock = menu.isLowStock()
 
     Card(
         modifier = Modifier
@@ -507,10 +533,10 @@ private fun MenuCatalogCard(
         colors = CardDefaults.cardColors(
             containerColor = if (outOfStock) SoftSurface else PureWhite
         ),
-        border = if (qtyInCart > 0) {
-            androidx.compose.foundation.BorderStroke(2.dp, RosePink)
-        } else {
-            androidx.compose.foundation.BorderStroke(1.dp, BorderOutline)
+        border = when {
+            qtyInCart > 0 -> androidx.compose.foundation.BorderStroke(2.dp, RosePink)
+            outOfStock || lowStock -> androidx.compose.foundation.BorderStroke(1.2.dp, DangerRed.copy(alpha = 0.55f))
+            else -> androidx.compose.foundation.BorderStroke(1.dp, BorderOutline)
         },
         elevation = CardDefaults.cardElevation(defaultElevation = if (outOfStock) 0.dp else 2.dp)
     ) {
@@ -551,26 +577,42 @@ private fun MenuCatalogCard(
                 // Stock Badge
                 Surface(
                     color = when {
-                        outOfStock -> DangerRedSoft
-                        lowStock -> WarningAmberSoft
+                        outOfStock || lowStock -> DangerRedSoft
                         else -> ForestGreenSoft
                     },
+                    border = if (outOfStock || lowStock) {
+                        androidx.compose.foundation.BorderStroke(1.dp, DangerRed.copy(alpha = 0.45f))
+                    } else null,
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
+                        .testTag("pos_stock_badge_${menu.id}")
                 ) {
-                    Text(
-                        text = if (outOfStock) "Habis" else "Stok ${menu.stock}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when {
-                            outOfStock -> DangerRed
-                            lowStock -> WarningAmber
-                            else -> ForestGreenDark
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (outOfStock || lowStock) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = if (outOfStock) "Stok habis" else "Stok menipis",
+                                tint = DangerRed,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                        Text(
+                            text = when {
+                                outOfStock -> "Habis"
+                                lowStock -> "Menipis (${menu.stock})"
+                                else -> "Stok ${menu.stock}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (outOfStock || lowStock) DangerRed else ForestGreenDark,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
 
                 if (qtyInCart > 0) {
@@ -614,6 +656,17 @@ private fun MenuCatalogCard(
                     color = ForestGreen,
                     fontWeight = FontWeight.Bold
                 )
+                if (lowStock || outOfStock) {
+                    Text(
+                        text = if (outOfStock) "Stok habis — perlu restok" else "Stok menipis! Sisa ${menu.stock}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DangerRed,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("pos_stock_warning_text_${menu.id}")
+                    )
+                }
             }
         }
     }

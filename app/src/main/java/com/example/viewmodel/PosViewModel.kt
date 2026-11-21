@@ -4,9 +4,13 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CigaraRepository
+import com.example.data.NetworkMonitor
+import com.example.data.PosDataSource
 import com.example.model.BestSellerEntry
 import com.example.model.CartItem
 import com.example.model.DailyChartPoint
+import com.example.model.DailySalesVolumePoint
+import com.example.model.DatabaseBackupResult
 import com.example.model.DiscountMode
 import com.example.model.ExpenseRecord
 import com.example.model.FinancialSummary
@@ -20,6 +24,7 @@ import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
 import com.example.model.TenantProfile
+import com.example.model.TransactionFeed
 import com.example.model.TransactionRecord
 import com.example.model.UiState
 import com.example.model.VoucherToken
@@ -32,6 +37,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -62,15 +69,26 @@ data class SubscriptionUiSummary(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PosViewModel(
-    private val repository: CigaraRepository,
+    private val repository: PosDataSource,
     val currentUserId: String,
-    val isAdminAccount: Boolean
+    val isAdminAccount: Boolean,
+    private val networkMonitor: NetworkMonitor? = null,
+    val isLocalPinMode: Boolean = false
 ) : ViewModel() {
+
+    private val adminRepository: CigaraRepository? = repository as? CigaraRepository
 
     private companion object {
         const val TAG = "PosViewModel"
         const val STOP_TIMEOUT_MS = 5000L
     }
+
+    val isOnline: StateFlow<Boolean> = (networkMonitor?.isOnlineFlow ?: flowOf(true))
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = networkMonitor?.isOnlineNow() ?: true
+        )
 
     private fun <T> FlowErrorState(
         flow: kotlinx.coroutines.flow.Flow<T>,
@@ -95,8 +113,38 @@ class PosViewModel(
     val menusState: StateFlow<UiState<List<MenuItem>>> =
         FlowErrorState(repository.observeMenus(currentUserId), "menu")
 
-    val transactionsState: StateFlow<UiState<List<TransactionRecord>>> =
-        FlowErrorState(repository.observeTransactions(currentUserId), "transaksi")
+    private val transactionFeedState: StateFlow<UiState<TransactionFeed>> =
+        FlowErrorState(repository.observeTransactionsWithMetadata(currentUserId), "transaksi")
+
+    val transactionsState: StateFlow<UiState<List<TransactionRecord>>> = transactionFeedState
+        .map { state ->
+            when (state) {
+                is UiState.Loading -> UiState.Loading
+                is UiState.Error -> UiState.Error(state.message)
+                is UiState.Success -> UiState.Success(state.data.transactions)
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = UiState.Loading
+        )
+
+    val pendingTransactionIds: StateFlow<Set<String>> = transactionFeedState
+        .map { state -> (state as? UiState.Success)?.data?.pendingWriteIds.orEmpty() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = emptySet()
+        )
+
+    val pendingSyncCount: StateFlow<Int> = pendingTransactionIds
+        .map { it.size }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = 0
+        )
 
     val expensesState: StateFlow<UiState<List<ExpenseRecord>>> =
         FlowErrorState(repository.observeExpenses(currentUserId), "pengeluaran")
@@ -138,8 +186,8 @@ class PosViewModel(
 
     // --- Admin Multi-Tenant Management Streams ---
 
-    val tenantsState: StateFlow<UiState<List<TenantProfile>>> = if (isAdminAccount) {
-        FlowErrorState(repository.observeAllTenants(), "daftar toko")
+    val tenantsState: StateFlow<UiState<List<TenantProfile>>> = if (isAdminAccount && adminRepository != null) {
+        FlowErrorState(adminRepository.observeAllTenants(), "daftar toko")
     } else {
         MutableStateFlow<UiState<List<TenantProfile>>>(UiState.Success(emptyList())).asStateFlow()
     }
@@ -162,10 +210,10 @@ class PosViewModel(
 
     private val adminTargetUidFlow = selectedTenant.map { it?.userId ?: "" }
 
-    private val rawAdminSubscription = if (isAdminAccount) {
+    private val rawAdminSubscription = if (isAdminAccount && adminRepository != null) {
         adminTargetUidFlow.flatMapLatest { targetUid ->
             if (targetUid.isBlank()) flowOf(null)
-            else repository.observeSubscription(targetUid).catch { error ->
+            else adminRepository.observeSubscription(targetUid).catch { error ->
                 if (error is CancellationException) throw error
                 Log.w(TAG, "Error observing admin target subscription", error)
                 emit(null)
@@ -184,11 +232,11 @@ class PosViewModel(
             initialValue = SubscriptionUiSummary(isReady = false)
         )
 
-    val adminVouchersState: StateFlow<UiState<List<VoucherToken>>> = if (isAdminAccount) {
+    val adminVouchersState: StateFlow<UiState<List<VoucherToken>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
             adminTargetUidFlow.flatMapLatest { targetUid ->
                 if (targetUid.isBlank()) flowOf(emptyList())
-                else repository.observeVouchers(targetUid)
+                else adminRepository.observeVouchers(targetUid)
             },
             "voucher toko"
         )
@@ -196,11 +244,11 @@ class PosViewModel(
         MutableStateFlow<UiState<List<VoucherToken>>>(UiState.Success(emptyList())).asStateFlow()
     }
 
-    val adminPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> = if (isAdminAccount) {
+    val adminPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
             adminTargetUidFlow.flatMapLatest { targetUid ->
                 if (targetUid.isBlank()) flowOf(emptyList())
-                else repository.observeSubscriptionPayments(targetUid)
+                else adminRepository.observeSubscriptionPayments(targetUid)
             },
             "riwayat pembayaran"
         )
@@ -380,6 +428,51 @@ class PosViewModel(
         initialValue = FinancialSummary()
     )
 
+    val last7DaysSalesVolume: StateFlow<List<DailySalesVolumePoint>> = combine(
+        transactionsState,
+        _serverNowMs
+    ) { txUi, serverMs ->
+        val allTxs = (txUi as? UiState.Success)?.data ?: emptyList()
+        val nowMs = serverMs ?: System.currentTimeMillis()
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            add(Calendar.DAY_OF_YEAR, -6)
+        }
+
+        val dayBuckets = ArrayList<Triple<Long, Long, Date>>(7)
+        for (i in 0..6) {
+            val start = cal.timeInMillis
+            val date = Date(start)
+            val end = start + 86_400_000L - 1L
+            dayBuckets.add(Triple(start, end, date))
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+        }
+
+        dayBuckets.map { (startMs, endMs, date) ->
+            val dayTxs = allTxs.filter { tx ->
+                val t = tx.createdAt?.toDate()?.time ?: nowMs
+                t in startMs..endMs
+            }
+            val itemsSold = dayTxs.sumOf { tx -> tx.items.sumOf { it.quantity } }
+            val revenue = dayTxs.sumOf { it.totalAmount }
+            DailySalesVolumePoint(
+                label = Formatters.shortDay(date),
+                fullDateLabel = Formatters.dayWithWeekday(date),
+                itemsSold = itemsSold,
+                transactionCount = dayTxs.size,
+                revenue = revenue
+            )
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = emptyList()
+    )
+
     // Transient UI events & modals
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -390,13 +483,43 @@ class PosViewModel(
     private val _activeReceipt = MutableStateFlow<TransactionRecord?>(null)
     val activeReceipt: StateFlow<TransactionRecord?> = _activeReceipt.asStateFlow()
 
+    private val _activeReceiptPendingSync = MutableStateFlow(false)
+    val activeReceiptPendingSync: StateFlow<Boolean> = _activeReceiptPendingSync.asStateFlow()
+
     init {
         initializeAndSyncServerClock()
+        observeConnectivityForAutoSync()
+    }
+
+    private fun observeConnectivityForAutoSync() {
+        viewModelScope.launch {
+            isOnline
+                .drop(1)
+                .distinctUntilChanged()
+                .collect { online ->
+                    if (online) {
+                        syncPendingWritesAndRefresh()
+                    }
+                }
+        }
+    }
+
+    fun syncPendingWritesAndRefresh() {
+        viewModelScope.launch {
+            val hadPending = pendingSyncCount.value > 0
+            repository.waitForPendingWrites()
+                .onSuccess {
+                    if (hadPending) {
+                        _statusMessage.value = "Koneksi pulih: transaksi offline berhasil disinkronkan ke server."
+                    }
+                }
+            initializeAndSyncServerClock()
+        }
     }
 
     fun initializeAndSyncServerClock() {
         viewModelScope.launch {
-            repository.syncServerTimeAndInitializeStore(currentUserId)
+            repository.syncServerTimeAndInitializeStore(currentUserId, isOnline = isOnline.value)
                 .onSuccess { serverMs -> _serverNowMs.value = serverMs }
                 .onFailure { err ->
                     _statusMessage.value = err.localizedMessage ?: "Gagal sinkronisasi server."
@@ -406,7 +529,7 @@ class PosViewModel(
 
     fun refreshServerClock() {
         viewModelScope.launch {
-            repository.probeServerTime(currentUserId)
+            repository.probeServerTime(currentUserId, isOnline = isOnline.value)
                 .onSuccess { serverMs -> _serverNowMs.value = serverMs }
         }
     }
@@ -522,11 +645,20 @@ class PosViewModel(
                 taxAmount = totals.taxAmount,
                 totalAmount = totals.totalAmount,
                 cashReceived = actualReceived,
-                changeAmount = change
-            ).onSuccess { record ->
+                changeAmount = change,
+                isOnline = isOnline.value,
+                onQueuedSyncFailure = { err ->
+                    _statusMessage.value = "Sinkronisasi transaksi tertunda gagal: ${err.localizedMessage ?: "periksa langganan/stok"}"
+                }
+            ).onSuccess { outcome ->
                 clearCart()
-                _activeReceipt.value = record
-                refreshServerClock()
+                _activeReceiptPendingSync.value = outcome.queuedOffline
+                _activeReceipt.value = outcome.record
+                if (outcome.queuedOffline) {
+                    _statusMessage.value = "Transaksi disimpan offline dan otomatis tersinkron saat internet pulih."
+                } else {
+                    refreshServerClock()
+                }
             }.onFailure { err ->
                 _statusMessage.value = err.localizedMessage ?: "Transaksi gagal diproses."
                 refreshServerClock()
@@ -536,11 +668,13 @@ class PosViewModel(
     }
 
     fun openReceiptPreview(tx: TransactionRecord) {
+        _activeReceiptPendingSync.value = tx.id in pendingTransactionIds.value
         _activeReceipt.value = tx
     }
 
     fun dismissReceiptPreview() {
         _activeReceipt.value = null
+        _activeReceiptPendingSync.value = false
     }
 
     fun saveMenuItem(
@@ -704,10 +838,11 @@ class PosViewModel(
     }
 
     fun adminExtend(days: Long) {
+        val repo = adminRepository ?: return
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminExtendDays(targetUid, days)
+            repo.adminExtendDays(targetUid, days)
                 .onSuccess {
                     _statusMessage.value = "Masa aktif ditambah +$days hari."
                     refreshServerClock()
@@ -718,10 +853,11 @@ class PosViewModel(
     }
 
     fun adminSetExpiry(expiryMs: Long) {
+        val repo = adminRepository ?: return
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminSetExpiryTimestamp(targetUid, expiryMs)
+            repo.adminSetExpiryTimestamp(targetUid, expiryMs)
                 .onSuccess {
                     _statusMessage.value = "Tanggal jatuh tempo diperbarui."
                     refreshServerClock()
@@ -732,10 +868,11 @@ class PosViewModel(
     }
 
     fun adminSetLocked(locked: Boolean) {
+        val repo = adminRepository ?: return
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminToggleLock(targetUid, locked)
+            repo.adminToggleLock(targetUid, locked)
                 .onSuccess {
                     _statusMessage.value = if (locked) "Akses kasir dikunci paksa (Suspended)." else "Akses kasir dibuka kembali."
                     refreshServerClock()
@@ -746,10 +883,11 @@ class PosViewModel(
     }
 
     fun adminCreateVoucher(customCode: String, durationDays: Long) {
+        val repo = adminRepository ?: return
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminGenerateVoucher(targetUid, customCode, durationDays)
+            repo.adminGenerateVoucher(targetUid, customCode, durationDays)
                 .onSuccess { code ->
                     _statusMessage.value = "Kode token '$code' (+$durationDays hari) dibuat!"
                 }
@@ -759,14 +897,36 @@ class PosViewModel(
     }
 
     fun adminUpdateBilling(priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) {
+        val repo = adminRepository ?: return
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repository.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+            repo.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
                 .onSuccess { _statusMessage.value = "Konfigurasi harga & WA Admin diperbarui." }
                 .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui konfigurasi." }
             _isBusy.value = false
         }
+    }
+
+    fun exportDatabaseBackup(onReady: (DatabaseBackupResult) -> Unit) {
+        val repo = adminRepository ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val tenants = (tenantsState.value as? UiState.Success)?.data.orEmpty()
+            repo.exportAllDatabaseBackupCsv(
+                tenants = tenants,
+                fallbackStoreName = settingsState.value.storeName
+            ).onSuccess { backup ->
+                onReady(backup)
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Gagal mengekspor backup database."
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun notifyBackupResult(message: String) {
+        _statusMessage.value = message
     }
 
     private fun computePeriodBounds(
