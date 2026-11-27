@@ -8,6 +8,8 @@ import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
+import com.example.model.SplitCheckoutOutcome
+import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionStatus
 import com.example.model.TransactionFeed
@@ -173,6 +175,97 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 transactionsFlow.value = listOf(txRecord) + transactionsFlow.value
                 persistLocked()
                 CheckoutOutcome(record = txRecord, queuedOffline = false)
+            }
+        }
+    }
+
+    override suspend fun checkoutSplitShares(
+        userId: String,
+        cartItems: List<CartItem>,
+        orderType: OrderType,
+        tableNumber: String,
+        cashierName: String,
+        discountLabel: String,
+        shares: List<SplitPaymentShare>,
+        isOnline: Boolean,
+        onQueuedSyncFailure: ((Throwable) -> Unit)?
+    ): Result<SplitCheckoutOutcome> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(cartItems.isNotEmpty()) { "Keranjang masih kosong." }
+            require(cartItems.size <= 50) { "Maksimal 50 jenis item per struk." }
+            require(shares.size in 2..10) { "Jumlah split bill harus antara 2 sampai 10 bagian." }
+
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowMs = System.currentTimeMillis()
+                val currentSub = subscriptionFlow.value
+                val expMs = currentSub?.expiredAt?.toDate()?.time ?: 0L
+                if (currentSub == null || currentSub.locked || nowMs >= expMs) {
+                    throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang di Pengaturan untuk melanjutkan transaksi.")
+                }
+                val nowTs = Timestamp(Date(nowMs))
+                val currentMenus = menusFlow.value.toMutableList()
+
+                for (cartItem in cartItems) {
+                    val idx = currentMenus.indexOfFirst { it.id == cartItem.menu.id }
+                    if (idx < 0) {
+                        throw IllegalStateException("Menu '${cartItem.menu.name}' tidak ditemukan.")
+                    }
+                    val menu = currentMenus[idx]
+                    if (menu.stock < cartItem.quantity) {
+                        throw IllegalStateException("Stok '${menu.name}' tidak mencukupi (sisa ${menu.stock}).")
+                    }
+                    currentMenus[idx] = menu.copy(
+                        stock = menu.stock - cartItem.quantity.toLong(),
+                        updatedAt = nowTs
+                    )
+                }
+
+                val baseReceipt = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(nowMs))
+                val cleanCashier = cashierName.ifBlank { "Kasir Utama" }.take(60)
+                val itemsSummary = cartItems.joinToString(", ") { "${it.menu.name} x${it.quantity}" }.take(80)
+                val splitTag = if (discountLabel.isNotBlank()) "${discountLabel.take(28)} • Split" else "Split Bagi Rata"
+
+                val createdRecords = shares.map { share ->
+                    val splitTable = if (orderType == OrderType.DINE_IN && tableNumber.isNotBlank()) {
+                        "${tableNumber.take(18)} (${share.shareIndex}/${share.totalShares})".take(30)
+                    } else {
+                        "Split ${share.shareIndex}/${share.totalShares}"
+                    }
+                    TransactionRecord(
+                        id = "tx_${UUID.randomUUID().toString().take(12)}",
+                        userId = LOCAL_CASHIER_ID,
+                        receiptNumber = "$baseReceipt-S${share.shareIndex}/${share.totalShares}".take(60),
+                        cashierName = cleanCashier,
+                        orderType = orderType.label,
+                        tableNumber = splitTable,
+                        paymentMethod = share.paymentMethod.label,
+                        items = listOf(
+                            TransactionLineItem(
+                                menuId = "split_${share.shareIndex}_of_${share.totalShares}",
+                                name = "Split ${share.shareIndex}/${share.totalShares}: $itemsSummary".take(120),
+                                quantity = 1L,
+                                unitPrice = share.subtotal,
+                                unitCost = share.totalCost,
+                                note = "Bagi rata ${share.shareIndex} dari ${share.totalShares} orang"
+                            )
+                        ),
+                        subtotal = share.subtotal,
+                        discountAmount = share.discountAmount,
+                        discountLabel = splitTag.take(40),
+                        taxAmount = share.taxAmount,
+                        totalAmount = share.totalAmount,
+                        totalCost = share.totalCost,
+                        cashReceived = share.cashReceived,
+                        changeAmount = share.changeAmount,
+                        createdAt = nowTs
+                    )
+                }
+
+                menusFlow.value = currentMenus
+                transactionsFlow.value = createdRecords + transactionsFlow.value
+                persistLocked()
+                SplitCheckoutOutcome(records = createdRecords, queuedOffline = false)
             }
         }
     }

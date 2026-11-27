@@ -11,6 +11,8 @@ import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
+import com.example.model.SplitCheckoutOutcome
+import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
@@ -988,6 +990,241 @@ class CigaraRepository(
         changeAmount = changeAmount,
         createdAt = Timestamp(Date(createdAtMs))
     )
+
+    override suspend fun checkoutSplitShares(
+        userId: String,
+        cartItems: List<CartItem>,
+        orderType: OrderType,
+        tableNumber: String,
+        cashierName: String,
+        discountLabel: String,
+        shares: List<SplitPaymentShare>,
+        isOnline: Boolean,
+        onQueuedSyncFailure: ((Throwable) -> Unit)?
+    ): Result<SplitCheckoutOutcome> {
+        val txCol = userRoot(userId).collection("transactions")
+        val subRef = userRoot(userId).collection("subscription").document("current")
+        val txRefs = shares.map { txCol.document() }
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            require(cartItems.isNotEmpty()) { "Keranjang masih kosong." }
+            require(cartItems.size <= 50) { "Maksimal 50 jenis item per struk." }
+            require(shares.size in 2..10) { "Jumlah split bill harus antara 2 sampai 10 bagian." }
+
+            val cleanCashier = cashierName.ifBlank { "Kasir Utama" }.take(60)
+            val itemsSummary = cartItems.joinToString(", ") { "${it.menu.name} x${it.quantity}" }.take(80)
+            val cleanDiscountLabel = if (discountLabel.isNotBlank()) {
+                "${discountLabel.take(28)} • Split".take(40)
+            } else {
+                "Split Bagi Rata"
+            }
+            val isAdmin = isAdminEmail(auth.currentUser?.email)
+
+            fun buildShareRecord(
+                docId: String,
+                baseReceipt: String,
+                share: SplitPaymentShare,
+                createdAtMs: Long
+            ): Pair<TransactionRecord, Map<String, Any>> {
+                val receiptNum = "$baseReceipt-S${share.shareIndex}/${share.totalShares}".take(60)
+                val splitTable = if (orderType == OrderType.DINE_IN && tableNumber.isNotBlank()) {
+                    "${tableNumber.take(18)} (${share.shareIndex}/${share.totalShares})".take(30)
+                } else {
+                    "Split ${share.shareIndex}/${share.totalShares}"
+                }
+                val lineItem = TransactionLineItem(
+                    menuId = "split_${share.shareIndex}_of_${share.totalShares}",
+                    name = "Split ${share.shareIndex}/${share.totalShares}: $itemsSummary".take(120),
+                    quantity = 1L,
+                    unitPrice = share.subtotal,
+                    unitCost = share.totalCost,
+                    note = "Bagi rata ${share.shareIndex} dari ${share.totalShares} orang"
+                )
+                val lineMap = mapOf(
+                    "menuId" to lineItem.menuId,
+                    "name" to lineItem.name,
+                    "quantity" to lineItem.quantity,
+                    "unitPrice" to lineItem.unitPrice,
+                    "unitCost" to lineItem.unitCost,
+                    "note" to lineItem.note
+                )
+                val payload = mapOf(
+                    "userId" to uid,
+                    "receiptNumber" to receiptNum,
+                    "cashierName" to cleanCashier,
+                    "orderType" to orderType.label,
+                    "tableNumber" to splitTable,
+                    "paymentMethod" to share.paymentMethod.label,
+                    "items" to listOf(lineMap),
+                    "subtotal" to share.subtotal,
+                    "discountAmount" to share.discountAmount,
+                    "discountLabel" to cleanDiscountLabel,
+                    "taxAmount" to share.taxAmount,
+                    "totalAmount" to share.totalAmount,
+                    "totalCost" to share.totalCost,
+                    "cashReceived" to share.cashReceived,
+                    "changeAmount" to share.changeAmount,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+                val record = TransactionRecord(
+                    id = docId,
+                    userId = uid,
+                    receiptNumber = receiptNum,
+                    cashierName = cleanCashier,
+                    orderType = orderType.label,
+                    tableNumber = splitTable,
+                    paymentMethod = share.paymentMethod.label,
+                    items = listOf(lineItem),
+                    subtotal = share.subtotal,
+                    discountAmount = share.discountAmount,
+                    discountLabel = cleanDiscountLabel,
+                    taxAmount = share.taxAmount,
+                    totalAmount = share.totalAmount,
+                    totalCost = share.totalCost,
+                    cashReceived = share.cashReceived,
+                    changeAmount = share.changeAmount,
+                    createdAt = Timestamp(Date(createdAtMs))
+                )
+                return record to payload
+            }
+
+            if (isOnline) {
+                try {
+                    val serverMs = withTimeout(SERVER_PROBE_TIMEOUT_MS) {
+                        val existingSub = subRef.get(Source.SERVER).await()
+                        if (!existingSub.exists()) {
+                            initializeInsideLock(uid).getOrThrow()
+                        } else {
+                            subRef.update(
+                                mapOf(
+                                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                            val snap = subRef.get(Source.SERVER).await()
+                            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            snap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                                ?: snap.getTimestamp("updatedAt", est)?.toDate()?.time
+                                ?: System.currentTimeMillis()
+                        }
+                    }
+
+                    val baseReceipt = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(serverMs))
+                    val builtPairs = shares.mapIndexed { idx, share ->
+                        buildShareRecord(txRefs[idx].id, baseReceipt, share, serverMs)
+                    }
+
+                    db.runTransaction { transaction ->
+                        val subSnap = transaction.get(subRef)
+                        val locked = subSnap.getBoolean("locked") ?: true
+                        val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
+                        if (!isAdmin && (locked || serverMs >= expiredAt)) {
+                            throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
+                        }
+
+                        val menuUpdates = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, Long>>()
+                        for (item in cartItems) {
+                            val mRef = userRoot(uid).collection("menus").document(item.menu.id)
+                            val mSnap = transaction.get(mRef)
+                            val currentStock = mSnap.getLong("stock") ?: 0L
+                            if (currentStock < item.quantity) {
+                                throw IllegalStateException("Stok '${item.menu.name}' tidak mencukupi (sisa $currentStock).")
+                            }
+                            menuUpdates.add(mRef to (currentStock - item.quantity.toLong()))
+                        }
+
+                        menuUpdates.forEach { (ref, newStock) ->
+                            transaction.update(
+                                ref,
+                                mapOf(
+                                    "stock" to newStock,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            )
+                        }
+
+                        builtPairs.forEachIndexed { idx, (_, payload) ->
+                            transaction.set(txRefs[idx], payload)
+                        }
+                    }.await()
+
+                    return Result.success(
+                        SplitCheckoutOutcome(
+                            records = builtPairs.map { it.first },
+                            queuedOffline = false
+                        )
+                    )
+                } catch (timeout: TimeoutCancellationException) {
+                    Log.w("CigaraRepository", "Online split checkout timed out; queueing offline batch", timeout)
+                } catch (e: Exception) {
+                    if (!isOfflineException(e)) throw e
+                    Log.w("CigaraRepository", "Network unavailable during split checkout; queueing offline batch", e)
+                }
+            }
+
+            // Offline persistence queue path
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val subSnap = runCatching { subRef.get(Source.CACHE).await() }.getOrNull()
+            val cachedSyncMs = subSnap?.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: subSnap?.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: 0L
+            val effectiveNowMs = maxOf(cachedSyncMs, System.currentTimeMillis())
+
+            if (!isAdmin) {
+                if (subSnap == null || !subSnap.exists()) {
+                    throw IllegalStateException("Data langganan belum tersimpan offline. Hubungkan ke internet terlebih dahulu.")
+                }
+                val locked = subSnap.getBoolean("locked") ?: true
+                val expiredAt = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: 0L
+                if (locked || effectiveNowMs >= expiredAt) {
+                    throw IllegalStateException("Langganan telah berakhir atau terkunci. Perpanjang untuk melanjutkan transaksi.")
+                }
+            }
+
+            val batch = db.batch()
+            for (item in cartItems) {
+                val mRef = userRoot(uid).collection("menus").document(item.menu.id)
+                val mSnap = runCatching { mRef.get(Source.CACHE).await() }.getOrNull()
+                val currentStock = mSnap?.getLong("stock") ?: item.menu.stock
+                if (currentStock < item.quantity) {
+                    throw IllegalStateException("Stok '${item.menu.name}' tidak mencukupi (sisa $currentStock).")
+                }
+                batch.update(
+                    mRef,
+                    mapOf(
+                        "stock" to FieldValue.increment(-item.quantity.toLong()),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+
+            val baseReceipt = "CGR-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(effectiveNowMs))
+            val builtPairs = shares.mapIndexed { idx, share ->
+                buildShareRecord(txRefs[idx].id, baseReceipt, share, effectiveNowMs)
+            }
+            builtPairs.forEachIndexed { idx, (_, payload) ->
+                batch.set(txRefs[idx], payload)
+            }
+
+            batch.commit().addOnFailureListener { err ->
+                handleFirestoreError(err, OperationType.CREATE, txCol.path)
+                onQueuedSyncFailure?.invoke(err)
+            }
+
+            Result.success(
+                SplitCheckoutOutcome(
+                    records = builtPairs.map { it.first },
+                    queuedOffline = true
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, txCol.path)
+            Result.failure(e)
+        }
+    }
 
     override suspend fun upsertMenuItem(
         userId: String,

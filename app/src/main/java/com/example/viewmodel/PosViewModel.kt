@@ -20,6 +20,7 @@ import com.example.model.MenuItem
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
 import com.example.model.ReportPeriod
+import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
@@ -393,10 +394,12 @@ class PosViewModel(
 
         val bestMap = mutableMapOf<String, Pair<Long, Long>>()
         txs.forEach { tx ->
-            tx.items.forEach { line ->
-                val cur = bestMap[line.name] ?: (0L to 0L)
-                bestMap[line.name] = (cur.first + line.quantity) to (cur.second + (line.unitPrice * line.quantity))
-            }
+            tx.items
+                .filterNot { it.menuId.startsWith("split_") }
+                .forEach { line ->
+                    val cur = bestMap[line.name] ?: (0L to 0L)
+                    bestMap[line.name] = (cur.first + line.quantity) to (cur.second + (line.unitPrice * line.quantity))
+                }
         }
         val bestSellers = bestMap.entries
             .map { BestSellerEntry(it.key, it.value.first, it.value.second) }
@@ -482,6 +485,9 @@ class PosViewModel(
 
     private val _activeReceipt = MutableStateFlow<TransactionRecord?>(null)
     val activeReceipt: StateFlow<TransactionRecord?> = _activeReceipt.asStateFlow()
+
+    private val _activeSplitReceipts = MutableStateFlow<List<TransactionRecord>>(emptyList())
+    val activeSplitReceipts: StateFlow<List<TransactionRecord>> = _activeSplitReceipts.asStateFlow()
 
     private val _activeReceiptPendingSync = MutableStateFlow(false)
     val activeReceiptPendingSync: StateFlow<Boolean> = _activeReceiptPendingSync.asStateFlow()
@@ -652,6 +658,7 @@ class PosViewModel(
                 }
             ).onSuccess { outcome ->
                 clearCart()
+                _activeSplitReceipts.value = emptyList()
                 _activeReceiptPendingSync.value = outcome.queuedOffline
                 _activeReceipt.value = outcome.record
                 if (outcome.queuedOffline) {
@@ -667,13 +674,168 @@ class PosViewModel(
         }
     }
 
+    fun checkoutSplitByItem(
+        selectedQuantities: Map<String, Int>,
+        paymentMethod: PaymentMethod,
+        cashReceived: Long
+    ) {
+        val currentCart = _cartItems.value
+        if (currentCart.isEmpty()) return
+
+        val splitItems = currentCart.mapNotNull { item ->
+            val q = (selectedQuantities[item.menu.id] ?: 0).coerceIn(0, item.quantity)
+            if (q > 0) item.copy(quantity = q) else null
+        }
+        if (splitItems.isEmpty()) {
+            _statusMessage.value = "Pilih minimal 1 item untuk split bill."
+            return
+        }
+
+        val fullTotals = cartTotals.value
+        val splitSubtotal = splitItems.sumOf { it.menu.sellingPrice * it.quantity.toLong() }
+        val isPayingAll = splitItems.size == currentCart.size &&
+            splitItems.all { s -> currentCart.firstOrNull { it.menu.id == s.menu.id }?.quantity == s.quantity }
+
+        val splitDiscount = when {
+            fullTotals.discountAmount <= 0L || fullTotals.subtotal <= 0L -> 0L
+            isPayingAll -> fullTotals.discountAmount
+            else -> (fullTotals.discountAmount * splitSubtotal) / fullTotals.subtotal
+        }
+        val afterDisc = (splitSubtotal - splitDiscount).coerceAtLeast(0L)
+        val settings = settingsState.value
+        val splitTax = if (settings.taxEnabled && settings.taxPercent > 0L) {
+            afterDisc * settings.taxPercent / 100L
+        } else 0L
+        val splitTotal = afterDisc + splitTax
+
+        if (paymentMethod == PaymentMethod.TUNAI && cashReceived < splitTotal) {
+            _statusMessage.value = "Uang tunai kurang dari total split item."
+            return
+        }
+        val actualReceived = if (paymentMethod == PaymentMethod.TUNAI) cashReceived else splitTotal
+        val change = (actualReceived - splitTotal).coerceAtLeast(0L)
+        val splitDiscLabel = if (fullTotals.discountLabel.isNotBlank()) {
+            "${fullTotals.discountLabel.take(30)} • Split".take(40)
+        } else {
+            "Split Item"
+        }
+
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.checkoutOrder(
+                userId = currentUserId,
+                cartItems = splitItems,
+                orderType = _orderType.value,
+                tableNumber = _tableNumber.value,
+                paymentMethod = paymentMethod,
+                cashierName = settings.cashierName,
+                subtotal = splitSubtotal,
+                discountAmount = splitDiscount,
+                discountLabel = splitDiscLabel,
+                taxAmount = splitTax,
+                totalAmount = splitTotal,
+                cashReceived = actualReceived,
+                changeAmount = change,
+                isOnline = isOnline.value,
+                onQueuedSyncFailure = { err ->
+                    _statusMessage.value = "Sinkronisasi split bill tertunda gagal: ${err.localizedMessage ?: "periksa langganan/stok"}"
+                }
+            ).onSuccess { outcome ->
+                val remaining = currentCart.mapNotNull { item ->
+                    val paidQty = (selectedQuantities[item.menu.id] ?: 0).coerceIn(0, item.quantity)
+                    val leftQty = item.quantity - paidQty
+                    if (leftQty > 0) item.copy(quantity = leftQty) else null
+                }
+                if (remaining.isEmpty()) {
+                    clearCart()
+                } else {
+                    _cartItems.value = remaining
+                    if (_discountMode.value == DiscountMode.NOMINAL && splitDiscount > 0L) {
+                        val origNominal = _discountInput.value.filter { it.isDigit() }.toLongOrNull() ?: 0L
+                        val leftNominal = (origNominal - splitDiscount).coerceAtLeast(0L)
+                        _discountInput.value = if (leftNominal > 0L) leftNominal.toString() else ""
+                    }
+                }
+                _activeSplitReceipts.value = emptyList()
+                _activeReceiptPendingSync.value = outcome.queuedOffline
+                _activeReceipt.value = outcome.record
+                _statusMessage.value = when {
+                    outcome.queuedOffline && remaining.isNotEmpty() ->
+                        "Split bill disimpan offline. Sisa ${remaining.sumOf { it.quantity }} item masih di keranjang."
+                    outcome.queuedOffline ->
+                        "Split bill disimpan offline dan otomatis tersinkron saat internet pulih."
+                    remaining.isNotEmpty() ->
+                        "Pembayaran split item berhasil! Sisa ${remaining.sumOf { it.quantity }} item di keranjang."
+                    else ->
+                        "Seluruh item pesanan telah lunas dibayar!"
+                }
+                if (!outcome.queuedOffline) {
+                    refreshServerClock()
+                }
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Split bill gagal diproses."
+                refreshServerClock()
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun checkoutSplitEqual(shares: List<SplitPaymentShare>) {
+        val items = _cartItems.value
+        val settings = settingsState.value
+        val totals = cartTotals.value
+        if (items.isEmpty() || shares.size !in 2..10) return
+
+        val invalidCashShare = shares.firstOrNull {
+            it.paymentMethod == PaymentMethod.TUNAI && it.cashReceived < it.totalAmount
+        }
+        if (invalidCashShare != null) {
+            _statusMessage.value = "Tunai untuk Orang ${invalidCashShare.shareIndex} kurang dari tagihan."
+            return
+        }
+
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.checkoutSplitShares(
+                userId = currentUserId,
+                cartItems = items,
+                orderType = _orderType.value,
+                tableNumber = _tableNumber.value,
+                cashierName = settings.cashierName,
+                discountLabel = totals.discountLabel,
+                shares = shares,
+                isOnline = isOnline.value,
+                onQueuedSyncFailure = { err ->
+                    _statusMessage.value = "Sinkronisasi split bill tertunda gagal: ${err.localizedMessage ?: "periksa langganan/stok"}"
+                }
+            ).onSuccess { outcome ->
+                clearCart()
+                _activeSplitReceipts.value = outcome.records
+                _activeReceiptPendingSync.value = outcome.queuedOffline
+                _activeReceipt.value = outcome.records.firstOrNull()
+                if (outcome.queuedOffline) {
+                    _statusMessage.value = "Split bill (${outcome.records.size} struk) disimpan offline dan tersinkron saat internet pulih."
+                } else {
+                    _statusMessage.value = "Split bill ${outcome.records.size} bagian berhasil diproses!"
+                    refreshServerClock()
+                }
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Split bill gagal diproses."
+                refreshServerClock()
+            }
+            _isBusy.value = false
+        }
+    }
+
     fun openReceiptPreview(tx: TransactionRecord) {
+        _activeSplitReceipts.value = emptyList()
         _activeReceiptPendingSync.value = tx.id in pendingTransactionIds.value
         _activeReceipt.value = tx
     }
 
     fun dismissReceiptPreview() {
         _activeReceipt.value = null
+        _activeSplitReceipts.value = emptyList()
         _activeReceiptPendingSync.value = false
     }
 

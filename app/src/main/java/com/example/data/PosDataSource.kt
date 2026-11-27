@@ -6,6 +6,8 @@ import com.example.model.ExpenseRecord
 import com.example.model.MenuItem
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
+import com.example.model.SplitCheckoutOutcome
+import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
 import com.example.model.SubscriptionStatus
 import com.example.model.TransactionFeed
@@ -39,6 +41,18 @@ interface PosDataSource {
         isOnline: Boolean = true,
         onQueuedSyncFailure: ((Throwable) -> Unit)? = null
     ): Result<CheckoutOutcome>
+
+    suspend fun checkoutSplitShares(
+        userId: String,
+        cartItems: List<CartItem>,
+        orderType: OrderType,
+        tableNumber: String,
+        cashierName: String,
+        discountLabel: String,
+        shares: List<SplitPaymentShare>,
+        isOnline: Boolean = true,
+        onQueuedSyncFailure: ((Throwable) -> Unit)? = null
+    ): Result<SplitCheckoutOutcome>
 
     suspend fun upsertMenuItem(
         userId: String,

@@ -259,6 +259,29 @@ data class CheckoutOutcome(
     val queuedOffline: Boolean
 )
 
+enum class SplitBillMode(val label: String) {
+    BY_ITEM("Pilih Item"),
+    EQUAL("Bagi Rata")
+}
+
+data class SplitPaymentShare(
+    val shareIndex: Int,
+    val totalShares: Int,
+    val paymentMethod: PaymentMethod,
+    val subtotal: Long,
+    val discountAmount: Long,
+    val taxAmount: Long,
+    val totalAmount: Long,
+    val totalCost: Long,
+    val cashReceived: Long,
+    val changeAmount: Long
+)
+
+data class SplitCheckoutOutcome(
+    val records: List<TransactionRecord>,
+    val queuedOffline: Boolean
+)
+
 object Formatters {
     private val idrLocale: Locale = Locale.forLanguageTag("id-ID")
     private val currencyFormat = NumberFormat.getNumberInstance(idrLocale)

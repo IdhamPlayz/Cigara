@@ -6,6 +6,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,10 +79,13 @@ fun ThermalReceiptDialog(
     settings: StoreSettings,
     isTestReceipt: Boolean = false,
     isPendingSync: Boolean = false,
+    splitReceipts: List<TransactionRecord> = emptyList(),
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     var selectedWidth by remember { mutableStateOf(ThermalWidth.MM_80) }
+    var selectedReceiptIdx by remember(splitReceipts, transaction.id) { mutableIntStateOf(0) }
+    val activeTx = splitReceipts.getOrNull(selectedReceiptIdx) ?: transaction
 
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -91,7 +96,7 @@ fun ThermalReceiptDialog(
                     ReceiptPrinter.writeReceiptPdfToStream(
                         context = context,
                         output = out,
-                        transaction = transaction,
+                        transaction = activeTx,
                         settings = settings,
                         width = selectedWidth
                     )
@@ -157,6 +162,29 @@ fun ThermalReceiptDialog(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SlateDark,
                                 fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                if (splitReceipts.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(bottom = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        splitReceipts.forEachIndexed { idx, _ ->
+                            FilterChip(
+                                selected = selectedReceiptIdx == idx,
+                                onClick = { selectedReceiptIdx = idx },
+                                label = { Text("Struk ${idx + 1}/${splitReceipts.size}") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = RosePink,
+                                    selectedLabelColor = SlateDark
+                                ),
+                                modifier = Modifier.testTag("split_receipt_tab_$idx")
                             )
                         }
                     }
@@ -251,12 +279,12 @@ fun ThermalReceiptDialog(
                             color = Color.LightGray
                         )
 
-                        ReceiptPairRow("No", transaction.receiptNumber, fontSize)
-                        ReceiptPairRow("Tgl", Formatters.receiptDateTime(transaction.createdAt), fontSize)
-                        ReceiptPairRow("Kasir", transaction.cashierName, fontSize)
-                        val orderInfo = if (transaction.orderType == OrderType.DINE_IN.label && transaction.tableNumber.isNotBlank()) {
-                            "${transaction.orderType} (${transaction.tableNumber})"
-                        } else transaction.orderType
+                        ReceiptPairRow("No", activeTx.receiptNumber, fontSize)
+                        ReceiptPairRow("Tgl", Formatters.receiptDateTime(activeTx.createdAt), fontSize)
+                        ReceiptPairRow("Kasir", activeTx.cashierName, fontSize)
+                        val orderInfo = if (activeTx.orderType == OrderType.DINE_IN.label && activeTx.tableNumber.isNotBlank()) {
+                            "${activeTx.orderType} (${activeTx.tableNumber})"
+                        } else activeTx.orderType
                         ReceiptPairRow("Tipe", orderInfo, fontSize)
 
                         HorizontalDivider(
@@ -264,7 +292,7 @@ fun ThermalReceiptDialog(
                             color = Color.LightGray
                         )
 
-                        transaction.items.forEach { item ->
+                        activeTx.items.forEach { item ->
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = item.name,
@@ -295,25 +323,25 @@ fun ThermalReceiptDialog(
                             color = Color.LightGray
                         )
 
-                        ReceiptPairRow("Subtotal", Formatters.rupiah(transaction.subtotal), fontSize)
-                        if (transaction.discountAmount > 0L) {
-                            val label = if (transaction.discountLabel.isNotBlank()) "Diskon (${transaction.discountLabel})" else "Diskon"
-                            ReceiptPairRow(label, "-${Formatters.rupiah(transaction.discountAmount)}", fontSize)
+                        ReceiptPairRow("Subtotal", Formatters.rupiah(activeTx.subtotal), fontSize)
+                        if (activeTx.discountAmount > 0L) {
+                            val label = if (activeTx.discountLabel.isNotBlank()) "Diskon (${activeTx.discountLabel})" else "Diskon"
+                            ReceiptPairRow(label, "-${Formatters.rupiah(activeTx.discountAmount)}", fontSize)
                         }
-                        if (transaction.taxAmount > 0L) {
-                            ReceiptPairRow("Pajak PB1", Formatters.rupiah(transaction.taxAmount), fontSize)
+                        if (activeTx.taxAmount > 0L) {
+                            ReceiptPairRow("Pajak PB1", Formatters.rupiah(activeTx.taxAmount), fontSize)
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         ReceiptPairRow(
                             "TOTAL BAYAR",
-                            Formatters.rupiah(transaction.totalAmount),
+                            Formatters.rupiah(activeTx.totalAmount),
                             fontSize = fontSize,
                             bold = true
                         )
-                        ReceiptPairRow("Metode", transaction.paymentMethod, fontSize)
-                        if (transaction.cashReceived > 0L) {
-                            ReceiptPairRow("Diterima", Formatters.rupiah(transaction.cashReceived), fontSize)
-                            ReceiptPairRow("Kembalian", Formatters.rupiah(transaction.changeAmount), fontSize)
+                        ReceiptPairRow("Metode", activeTx.paymentMethod, fontSize)
+                        if (activeTx.cashReceived > 0L) {
+                            ReceiptPairRow("Diterima", Formatters.rupiah(activeTx.cashReceived), fontSize)
+                            ReceiptPairRow("Kembalian", Formatters.rupiah(activeTx.changeAmount), fontSize)
                         }
 
                         HorizontalDivider(
@@ -339,7 +367,7 @@ fun ThermalReceiptDialog(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            savePdfLauncher.launch("Struk_${transaction.receiptNumber}_${selectedWidth.label}.pdf")
+                            savePdfLauncher.launch("Struk_${activeTx.receiptNumber}_${selectedWidth.label}.pdf")
                         },
                         modifier = Modifier
                             .weight(1f)
@@ -356,7 +384,7 @@ fun ThermalReceiptDialog(
                         onClick = {
                             ReceiptPrinter.printThermalReceipt(
                                 context = context,
-                                transaction = transaction,
+                                transaction = activeTx,
                                 settings = settings,
                                 width = selectedWidth
                             )

@@ -35,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BakeryDining
+import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Coffee
@@ -98,6 +99,7 @@ import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
+import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
 import com.example.model.UiState
 import com.example.model.isLowStock
@@ -145,10 +147,13 @@ fun PosScreen(
     onDiscountModeChange: (DiscountMode) -> Unit,
     onDiscountInputChange: (String) -> Unit,
     onClearCart: () -> Unit,
-    onCheckout: (PaymentMethod, Long) -> Unit
+    onCheckout: (PaymentMethod, Long) -> Unit,
+    onSplitByItem: (Map<String, Int>, PaymentMethod, Long) -> Unit = { _, _, _ -> },
+    onSplitEqual: (List<SplitPaymentShare>) -> Unit = {}
 ) {
     var noteEditingItem by remember { mutableStateOf<CartItem?>(null) }
     var showPaymentDialog by remember { mutableStateOf(false) }
+    var showSplitBillDialog by remember { mutableStateOf(false) }
     var showMobileCartSheet by remember { mutableStateOf(false) }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -194,6 +199,7 @@ fun PosScreen(
                         onDiscountModeChange = onDiscountModeChange,
                         onDiscountInputChange = onDiscountInputChange,
                         onClearCart = onClearCart,
+                        onOpenSplitBill = { showSplitBillDialog = true },
                         onProceedPayment = { showPaymentDialog = true }
                     )
                 }
@@ -306,6 +312,10 @@ fun PosScreen(
                         onClearCart()
                         showMobileCartSheet = false
                     },
+                    onOpenSplitBill = {
+                        showMobileCartSheet = false
+                        showSplitBillDialog = true
+                    },
                     onProceedPayment = {
                         showMobileCartSheet = false
                         showPaymentDialog = true
@@ -374,6 +384,24 @@ fun PosScreen(
             onConfirmPay = { method, cash ->
                 showPaymentDialog = false
                 onCheckout(method, cash)
+            }
+        )
+    }
+
+    if (showSplitBillDialog && cartItems.isNotEmpty()) {
+        SplitBillDialog(
+            cartItems = cartItems,
+            cartTotals = cartTotals,
+            settings = settings,
+            isBusy = isBusy,
+            onDismiss = { showSplitBillDialog = false },
+            onConfirmSplitByItem = { selectedMap, method, cash ->
+                showSplitBillDialog = false
+                onSplitByItem(selectedMap, method, cash)
+            },
+            onConfirmSplitEqual = { shares ->
+                showSplitBillDialog = false
+                onSplitEqual(shares)
             }
         )
     }
@@ -689,6 +717,7 @@ private fun OrderCartPanel(
     onDiscountModeChange: (DiscountMode) -> Unit,
     onDiscountInputChange: (String) -> Unit,
     onClearCart: () -> Unit,
+    onOpenSplitBill: () -> Unit,
     onProceedPayment: () -> Unit
 ) {
     Column(
@@ -924,26 +953,59 @@ private fun OrderCartPanel(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Button(
-            onClick = onProceedPayment,
-            enabled = cartItems.isNotEmpty() && !isBusy,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .testTag("checkout_pay_button"),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = RosePink,
-                contentColor = SlateDark
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Rounded.Payments, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Bayar Sekarang",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            OutlinedButton(
+                onClick = onOpenSplitBill,
+                enabled = cartItems.isNotEmpty() && !isBusy,
+                modifier = Modifier
+                    .weight(0.85f)
+                    .height(52.dp)
+                    .testTag("split_bill_button"),
+                shape = RoundedCornerShape(16.dp),
+                border = androidx.compose.foundation.BorderStroke(1.4.dp, ForestGreen),
+                contentPadding = PaddingValues(horizontal = 10.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.CallSplit,
+                    contentDescription = "Split Bill",
+                    tint = ForestGreen,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Split Bill",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = ForestGreen,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
+
+            Button(
+                onClick = onProceedPayment,
+                enabled = cartItems.isNotEmpty() && !isBusy,
+                modifier = Modifier
+                    .weight(1.15f)
+                    .height(52.dp)
+                    .testTag("checkout_pay_button"),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = RosePink,
+                    contentColor = SlateDark
+                )
+            ) {
+                Icon(Icons.Rounded.Payments, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Bayar",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
         }
     }
 }

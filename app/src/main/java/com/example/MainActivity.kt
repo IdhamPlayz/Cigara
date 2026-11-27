@@ -291,6 +291,7 @@ private fun CigaraAuthenticatedShell(
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val activeReceipt by viewModel.activeReceipt.collectAsStateWithLifecycle()
+    val activeSplitReceipts by viewModel.activeSplitReceipts.collectAsStateWithLifecycle()
     val activeReceiptPendingSync by viewModel.activeReceiptPendingSync.collectAsStateWithLifecycle()
 
     var showManualRenewalSheet by remember { mutableStateOf(false) }
@@ -703,7 +704,9 @@ private fun CigaraAuthenticatedShell(
                                     onDiscountModeChange = viewModel::setDiscountMode,
                                     onDiscountInputChange = viewModel::setDiscountInput,
                                     onClearCart = viewModel::clearCart,
-                                    onCheckout = viewModel::checkout
+                                    onCheckout = viewModel::checkout,
+                                    onSplitByItem = viewModel::checkoutSplitByItem,
+                                    onSplitEqual = viewModel::checkoutSplitEqual
                                 )
                             }
 
@@ -840,6 +843,7 @@ private fun CigaraAuthenticatedShell(
                 transaction = receiptTx,
                 settings = settings,
                 isPendingSync = activeReceiptPendingSync || (receiptTx.id in pendingTransactionIds),
+                splitReceipts = activeSplitReceipts,
                 onDismiss = viewModel::dismissReceiptPreview
             )
         }
