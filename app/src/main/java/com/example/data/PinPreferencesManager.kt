@@ -49,6 +49,21 @@ class PinPreferencesManager(context: Context) {
 
     suspend fun resetCashierPinToDefault() = resetPinToDefault(CASHIER_PIN_SCOPE)
 
+    suspend fun adminSetCashierPin(newPin: String): Result<Unit> {
+        val cleanNew = newPin.trim()
+        if (cleanNew.length !in MIN_PIN_LENGTH..MAX_PIN_LENGTH || !cleanNew.all { it.isDigit() }) {
+            return Result.failure(IllegalArgumentException("PIN baru harus terdiri dari 4 hingga 6 angka."))
+        }
+        appContext.pinDataStore.edit { prefs ->
+            prefs[lastUserIdKey] = CASHIER_PIN_SCOPE
+            prefs[hashKey(CASHIER_PIN_SCOPE)] = hashPin(CASHIER_PIN_SCOPE, cleanNew)
+            prefs[lengthKey(CASHIER_PIN_SCOPE)] = cleanNew.length
+            prefs[customizedKey(CASHIER_PIN_SCOPE)] = true
+            prefs[enabledKey(CASHIER_PIN_SCOPE)] = true
+        }
+        return Result.success(Unit)
+    }
+
     suspend fun markActiveUser(userId: String) {
         appContext.pinDataStore.edit { prefs ->
             prefs[lastUserIdKey] = userId
