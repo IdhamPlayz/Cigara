@@ -102,6 +102,7 @@ import com.example.ui.ReportsScreen
 import com.example.ui.SettingsScreen
 import com.example.ui.SubscriptionLockOverlay
 import com.example.ui.AdminDashboardScreen
+import com.example.ui.DashboardTopLeftNotification
 import com.example.ui.ThermalReceiptDialog
 import com.example.ui.signOutCigara
 import com.example.ui.theme.CigaraPosTheme
@@ -120,6 +121,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
@@ -227,12 +229,14 @@ private fun CigaraAuthenticatedShell(
                 } else {
                     CigaraRepository(FirestoreProvider.getDatabase(app))
                 }
+                val localStoreRepo = if (isAdmin) LocalPosRepository(app) else null
                 PosViewModel(
                     repository = dataSource,
                     currentUserId = currentUserId,
                     isAdminAccount = isAdmin,
                     networkMonitor = networkMonitor,
-                    isLocalPinMode = isLocalPinMode
+                    isLocalPinMode = isLocalPinMode,
+                    localStoreRepository = localStoreRepo
                 )
             }
         }
@@ -293,6 +297,7 @@ private fun CigaraAuthenticatedShell(
     val activeReceipt by viewModel.activeReceipt.collectAsStateWithLifecycle()
     val activeSplitReceipts by viewModel.activeSplitReceipts.collectAsStateWithLifecycle()
     val activeReceiptPendingSync by viewModel.activeReceiptPendingSync.collectAsStateWithLifecycle()
+    val dashboardNotification by viewModel.dashboardNotification.collectAsStateWithLifecycle()
 
     var showManualRenewalSheet by remember { mutableStateOf(false) }
     var showAdminPosPreview by remember { mutableStateOf(false) }
@@ -318,6 +323,17 @@ private fun CigaraAuthenticatedShell(
             snackbarHostState.showSnackbar(msg)
             pinFeedbackMessage = null
         }
+    }
+    LaunchedEffect(dashboardNotification?.id, activeReceipt) {
+        val currentNotif = dashboardNotification ?: return@LaunchedEffect
+        if (activeReceipt != null) return@LaunchedEffect
+        val timeoutMs = if (currentNotif.type == com.example.viewmodel.DashboardNotificationType.ORDER_ADDED) {
+            2800L
+        } else {
+            4500L
+        }
+        delay(timeoutMs)
+        viewModel.dismissDashboardNotification(currentNotif.id)
     }
 
     if (!isLocalPinMode && !isAdmin && !subSummary.isReady) {
@@ -408,7 +424,24 @@ private fun CigaraAuthenticatedShell(
                     onGenerateVoucher = viewModel::adminCreateVoucher,
                     onUpdateBillingConfig = viewModel::adminUpdateBilling,
                     onDownloadBackup = viewModel::exportDatabaseBackup,
-                    onBackupFeedback = viewModel::notifyBackupResult
+                    onBackupFeedback = viewModel::notifyBackupResult,
+                    onResetCashierPinToDefault = {
+                        scope.launch {
+                            pinManager.resetCashierPinToDefault()
+                            viewModel.notifyBackupResult("PIN Kasir Utama berhasil direset ke 1234.")
+                        }
+                    },
+                    onSetCustomCashierPin = { newPin ->
+                        scope.launch {
+                            pinManager.adminSetCashierPin(newPin)
+                                .onSuccess {
+                                    viewModel.notifyBackupResult("PIN Kasir Utama berhasil diperbarui ke PIN baru.")
+                                }
+                                .onFailure { err ->
+                                    viewModel.notifyBackupResult(err.localizedMessage ?: "Gagal mereset PIN Kasir.")
+                                }
+                        }
+                    }
                 )
             }
         }
@@ -584,7 +617,8 @@ private fun CigaraAuthenticatedShell(
                         }
                     }
 
-                    Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
                         // Offline & Pending Sync Status Banner (Google cloud mode only)
                         if (!isLocalPinMode && (!isOnline || pendingSyncCount > 0)) {
                             val bannerColor = if (!isOnline) WarningAmberSoft else ForestGreenSoft
@@ -795,6 +829,15 @@ private fun CigaraAuthenticatedShell(
                             }
                         }
                     }
+
+                        DashboardTopLeftNotification(
+                            notification = dashboardNotification,
+                            onDismiss = { viewModel.dismissDashboardNotification() },
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(start = 12.dp, top = 12.dp, end = 12.dp)
+                        )
+                    }
                 }
             }
         }
@@ -810,17 +853,6 @@ private fun CigaraAuthenticatedShell(
                 isLocalPinMode = isLocalPinMode,
                 onDismiss = { showManualRenewalSheet = false },
                 onRefreshClock = viewModel::refreshServerClock,
-                onConfirmDirectPayment = { packageLabel, method, amount, durationDays, referenceNote ->
-                    viewModel.activateDirectPayment(
-                        packageLabel = packageLabel,
-                        method = method,
-                        amount = amount,
-                        durationDays = durationDays,
-                        referenceNote = referenceNote
-                    ) {
-                        showManualRenewalSheet = false
-                    }
-                },
                 onRedeemVoucher = { code ->
                     viewModel.redeemVoucher(code) {
                         showManualRenewalSheet = false
