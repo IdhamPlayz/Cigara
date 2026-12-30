@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -29,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AccountBalance
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Key
@@ -113,8 +113,6 @@ fun SubscriptionLockOverlay(
     var selectedMethod by remember { mutableStateOf("QRIS") } // "QRIS" | "Transfer Bank"
     var voucherCode by remember { mutableStateOf("") }
     var showZoomedQris by remember { mutableStateOf(false) }
-    var showDirectConfirmDialog by remember { mutableStateOf(false) }
-    var paymentRefNote by remember { mutableStateOf("") }
 
     val priceYearly = if (subscription.priceMonthly > 0L) subscription.priceMonthly * 10L else 1_500_000L
     val pkgDays = when (selectedPkg) {
@@ -277,7 +275,7 @@ fun SubscriptionLockOverlay(
                         .testTag("pkg_1_year")
                 )
 
-                // Payment Method Selection (QRIS / Transfer Bank -> Aktivasi Langsung)
+                // Payment Method Selection (QRIS / Transfer Bank -> Konfirmasi Admin)
                 Text("Pilih Metode Pembayaran (Aktivasi via Admin)", style = MaterialTheme.typography.titleSmall, color = ForestGreen)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -413,7 +411,7 @@ fun SubscriptionLockOverlay(
                             }
 
                             Text(
-                                text = "Scan QRIS di atas dengan nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel), lalu tekan tombol konfirmasi di bawah agar paket langsung aktif.",
+                                text = "Scan QRIS di atas dengan nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel), lalu kirim bukti pembayaran ke WhatsApp Admin. Aktivasi hanya dapat diproses oleh Admin (idhamajja1122@gmail.com) atau melalui kode voucher resmi.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SlateMuted,
                                 textAlign = TextAlign.Center
@@ -494,7 +492,7 @@ fun SubscriptionLockOverlay(
                             }
 
                             Text(
-                                text = "Transfer sesuai nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel) ke rekening di atas, lalu tekan tombol konfirmasi di bawah agar paket langsung aktif.",
+                                text = "Transfer sesuai nominal ${Formatters.rupiah(pkgAmount)} ($pkgLabel) ke rekening di atas, lalu kirim bukti pembayaran ke WhatsApp Admin. Aktivasi hanya dapat diproses oleh Admin (idhamajja1122@gmail.com) atau melalui kode voucher resmi.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = SlateMuted
                             )
@@ -502,29 +500,8 @@ fun SubscriptionLockOverlay(
                     }
                 }
 
-                // Direct Instant Activation Button after QRIS / Bank Payment
+                // Primary Action: Send Payment Proof to Admin WhatsApp (no self-activation)
                 Button(
-                    onClick = { showDirectConfirmDialog = true },
-                    enabled = !isBusy,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .testTag("confirm_direct_payment_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = ForestGreen,
-                        contentColor = PureWhite
-                    )
-                ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Sudah Bayar via $selectedMethod • Aktifkan Langsung",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                OutlinedButton(
                     onClick = {
                         val rawDigits = subscription.adminWhatsapp.filter { it.isDigit() }
                         val waNum = when {
@@ -532,7 +509,7 @@ fun SubscriptionLockOverlay(
                             rawDigits.startsWith("0") -> "62" + rawDigits.drop(1)
                             else -> rawDigits
                         }
-                        val msg = "Halo Admin Cigara POS, saya sudah bayar via $selectedMethod untuk $pkgLabel (${Formatters.rupiah(pkgAmount)})."
+                        val msg = "Halo Admin Cigara POS, saya sudah bayar via $selectedMethod untuk $pkgLabel (${Formatters.rupiah(pkgAmount)}). Mohon verifikasi dan aktifkan paketnya."
                         val url = "https://wa.me/$waNum?text=${URLEncoder.encode(msg, "UTF-8")}"
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
@@ -542,18 +519,46 @@ fun SubscriptionLockOverlay(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 52.dp)
                         .testTag("whatsapp_confirm_button"),
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, RosePink),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = RosePinkSoft,
-                        contentColor = SlateDark
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ForestGreen,
+                        contentColor = PureWhite
                     )
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Kirim Bukti ke WhatsApp Admin (Opsional)", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Kirim Bukti ke WhatsApp Admin",
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                Surface(
+                    color = RosePinkSoft,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, RosePink.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = ForestGreenDark,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Aktivasi manual hanya dapat dilakukan oleh Admin melalui akun Google idhamajja1122@gmail.com.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SlateDark
+                        )
+                    }
                 }
 
                 HorizontalDivider(color = BorderOutline)
@@ -663,88 +668,6 @@ fun SubscriptionLockOverlay(
             confirmButton = {
                 TextButton(onClick = { showZoomedQris = false }) {
                     Text("Tutup")
-                }
-            }
-        )
-    }
-
-    if (showDirectConfirmDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!isBusy) showDirectConfirmDialog = false },
-            title = {
-                Text(
-                    text = "Konfirmasi Pembayaran $selectedMethod",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = ForestGreen,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Pastikan Anda telah menyelesaikan pembayaran berikut agar paket langsung diaktifkan:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SlateDark
-                    )
-                    Surface(
-                        color = ForestGreenSoft,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(pkgLabel, style = MaterialTheme.typography.titleSmall, color = ForestGreenDark, fontWeight = FontWeight.Bold)
-                            Text("Metode: $selectedMethod", style = MaterialTheme.typography.bodySmall, color = SlateDark)
-                            Text(
-                                text = "Total: ${Formatters.rupiah(pkgAmount)}",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                color = ForestGreen,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                    OutlinedTextField(
-                        value = paymentRefNote,
-                        onValueChange = { paymentRefNote = it.take(60) },
-                        label = { Text("Nama Pengirim / No. Ref (Opsional)") },
-                        placeholder = { Text("Contoh: BCA a.n. Budi / QRIS") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("direct_payment_ref_input")
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDirectConfirmDialog = false
-                        val ref = paymentRefNote.trim()
-                        paymentRefNote = ""
-                        onConfirmDirectPayment(
-                            pkgLabel,
-                            selectedMethod,
-                            pkgAmount,
-                            pkgDays,
-                            ref
-                        )
-                    },
-                    enabled = !isBusy,
-                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
-                    modifier = Modifier.testTag("confirm_activate_now_button")
-                ) {
-                    Text("Aktifkan Sekarang", fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDirectConfirmDialog = false },
-                    enabled = !isBusy
-                ) {
-                    Text("Batal")
                 }
             }
         )
