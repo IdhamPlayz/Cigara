@@ -410,4 +410,565 @@ fun AdminDashboardScreen(
                                             shape = RoundedCornerShape(14.dp),
                                             color = if (isSelected) ForestGreenSoft else SoftSurface,
                                             border = BorderStroke(
-                                                width = if (isSelected) 
+                                                width = if (isSelected) 2.dp else 1.dp,
+                                                color = if (isSelected) ForestGreen else BorderOutline
+                                            ),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .clickable { onSelectTenant(tenant.userId) }
+                                                .testTag("tenant_item_${tenant.userId}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(12.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = tenant.storeName.ifBlank { "Toko Cigara POS" },
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = if (isSelected) ForestGreenDark else SlateDark,
+                                                            fontWeight = FontWeight.Bold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        if (isSelfAdmin) {
+                                                            Surface(color = RosePinkSoft, shape = RoundedCornerShape(6.dp)) {
+                                                                Text(
+                                                                    text = "Akun Admin",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = SlateDark,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        } else if (isLocalPin) {
+                                                            Surface(
+                                                                color = if (isSelected) PureWhite else ForestGreenSoft,
+                                                                shape = RoundedCornerShape(6.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = "Kasir PIN",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = ForestGreenDark,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = tenant.ownerEmail.ifBlank { "UID: ${tenant.userId.take(10)}..." },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = SlateMuted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                if (isSelected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CheckCircle,
+                                                        contentDescription = "Terpilih",
+                                                        tint = ForestGreen
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // License Status & Quick Controls for selected client
+        if (selectedTenant != null) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = PureWhite),
+                    border = BorderStroke(1.dp, BorderOutline)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = selectedTenant.storeName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = ForestGreen,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "${selectedTenant.ownerEmail} • Paket: ${sub?.planName ?: "-"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SlateMuted
+                                )
+                            }
+                            Surface(
+                                color = if (subscriptionSummary.isLockedOrExpired) DangerRedSoft else ForestGreenSoft,
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = when {
+                                        !subscriptionSummary.isReady -> "MEMUAT..."
+                                        sub?.locked == true -> "SUSPENDED"
+                                        subscriptionSummary.isLockedOrExpired -> "EXPIRED"
+                                        else -> "AKTIF (${subscriptionSummary.remainingDays} Hari)"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (subscriptionSummary.isLockedOrExpired) DangerRed else SuccessGreen,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Jatuh Tempo (Server): ${Formatters.dateTime(sub?.expiredAt)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = SlateDark
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { onExtendDays(30L) },
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("admin_plus_30_button")
+                            ) {
+                                Text("+30 Hr")
+                            }
+                            Button(
+                                onClick = { onExtendDays(90L) },
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("admin_plus_90_button")
+                            ) {
+                                Text("+90 Hr")
+                            }
+                            Button(
+                                onClick = { onExtendDays(365L) },
+                                enabled = !isBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("admin_plus_365_button")
+                            ) {
+                                Text("+1 Thn")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = { showDatePicker = true },
+                            enabled = !isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Atur Tanggal Jatuh Tempo Manual")
+                        }
+
+                        val isCurrentlyLocked = sub?.locked == true
+                        Button(
+                            onClick = { onToggleLock(!isCurrentlyLocked) },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isCurrentlyLocked) SuccessGreen else DangerRed,
+                                contentColor = PureWhite
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("admin_suspend_toggle_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isCurrentlyLocked) Icons.Rounded.LockOpen else Icons.Rounded.Lock,
+                                contentDescription = null
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isCurrentlyLocked) "Buka Kunci (Aktifkan Kasir)" else "Kunci Paksa (Suspend)",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                            OutlinedButton(
+                                onClick = {
+                                    customNewPin = ""
+                                    customPinError = null
+                                    showResetPinDialog = true
+                                },
+                                enabled = !isBusy,
+                                border = BorderStroke(1.25.dp, ForestGreen),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreenDark),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("admin_reset_cashier_pin_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LockReset,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Reset PIN Kasir Utama", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Text(
+                                text = "Catatan: Password akun Google klien dikelola langsung oleh Google. Reset PIN hanya berlaku untuk toko Mode Kasir PIN.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SlateMuted
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Token / Voucher Generator
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = PureWhite),
+                    border = BorderStroke(1.dp, BorderOutline)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = ForestGreen)
+                            Text("Buat Kode Token untuk Klien Ini", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
+                        }
+                        Text(
+                            text = "Biarkan kode kosong untuk membuat token otomatis yang juga bisa diaktifkan di perangkat Kasir Mode PIN.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SlateMuted
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                "30" to "1 Bln (30 Hr)",
+                                "90" to "3 Bln (90 Hr)",
+                                "365" to "1 Thn (365 Hr)"
+                            ).forEach { (days, label) ->
+                                val isSelected = voucherDaysText == days
+                                OutlinedButton(
+                                    onClick = { voucherDaysText = days },
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (isSelected) ForestGreenSoft else PureWhite,
+                                        contentColor = ForestGreen
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = customVoucherCode,
+                                onValueChange = { customVoucherCode = it.uppercase() },
+                                label = { Text("Kode (Kosong = Acak)") },
+                                placeholder = { Text("Otomatis CGR-...") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.4f)
+                            )
+                            OutlinedTextField(
+                                value = voucherDaysText,
+                                onValueChange = { voucherDaysText = it.filter { c -> c.isDigit() } },
+                                label = { Text("Hari") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(0.7f)
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                onGenerateVoucher(customVoucherCode, voucherDaysText.toLongOrNull() ?: 30L)
+                                customVoucherCode = ""
+                            },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = RosePink, contentColor = SlateDark),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("generate_voucher_button")
+                        ) {
+                            Icon(Icons.Rounded.AddCircle, contentDescription = null)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Buat Token Sekali Pakai", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Generated Vouchers List
+            val voucherList = (vouchersState as? UiState.Success)?.data ?: emptyList()
+            if (voucherList.isNotEmpty()) {
+                item {
+                    Text("Daftar Kode Aktivasi Klien", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
+                }
+                items(voucherList, key = { it.code }) { v ->
+                    Surface(
+                        color = if (v.used) MaterialTheme.colorScheme.surfaceVariant else ForestGreenSoft,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = v.code,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = if (v.used) SlateMuted else ForestGreenDark,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "+${v.durationDays} hari • ${if (v.used) "Sudah dipakai (Hangus)" else "Tersedia"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (v.used) DangerRed else ForestGreen
+                                )
+                            }
+                            if (!v.used) {
+                                IconButton(onClick = {
+                                    clipboard.setText(AnnotatedString(v.code))
+                                    Toast.makeText(context, "Kode ${v.code} disalin.", Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Salin kode", tint = ForestGreen)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Billing Config (Package prices & WA Admin)
+            item {
+                Card(
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = PureWhite),
+                    border = BorderStroke(1.dp, BorderOutline)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Pengaturan Harga Paket & WA Admin", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = monthlyPriceText,
+                                onValueChange = { monthlyPriceText = it.filter { c -> c.isDigit() } },
+                                label = { Text("Harga 1 Bulan (Rp)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = quarterlyPriceText,
+                                onValueChange = { quarterlyPriceText = it.filter { c -> c.isDigit() } },
+                                label = { Text("Harga 3 Bulan (Rp)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = adminWaText,
+                            onValueChange = { adminWaText = it },
+                            label = { Text("Nomor WhatsApp Admin (628xxx)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = adminBankText,
+                            onValueChange = { adminBankText = it },
+                            label = { Text("Info Rekening Bank Admin") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Button(
+                            onClick = {
+                                onUpdateBillingConfig(
+                                    monthlyPriceText.toLongOrNull() ?: 150_000L,
+                                    quarterlyPriceText.toLongOrNull() ?: 400_000L,
+                                    adminWaText,
+                                    adminBankText
+                                )
+                            },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Simpan Pengaturan Paket")
+                        }
+                    }
+                }
+            }
+
+            // Subscription Payment History
+            val paymentList = (paymentsState as? UiState.Success)?.data ?: emptyList()
+            if (paymentList.isNotEmpty()) {
+                item {
+                    Text("Riwayat Aktivasi & Perpanjangan", style = MaterialTheme.typography.titleMedium, color = ForestGreen)
+                }
+                items(paymentList, key = { it.id }) { pay ->
+                    Surface(
+                        color = PureWhite,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, BorderOutline),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(pay.packageLabel, style = MaterialTheme.typography.titleSmall, color = SlateDark)
+                                Text("${pay.method} • Ref: ${pay.referenceCode}", style = MaterialTheme.typography.bodySmall, color = SlateMuted)
+                                Text(Formatters.dateTime(pay.createdAt), style = MaterialTheme.typography.labelSmall, color = SlateMuted)
+                            }
+                            Surface(
+                                color = if (pay.status == "PAID") ForestGreenSoft else RosePinkSoft,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = pay.status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (pay.status == "PAID") ForestGreen else SlateDark,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDatePicker) {
+        val dateState = rememberDatePickerState()
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        dateState.selectedDateMillis?.let { millis ->
+                            onSetExpiryMs(millis + 86_399_000L)
+                        }
+                        showDatePicker = false
+                    }
+                ) {
+                    Text("Simpan Tanggal")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) { Text("Batal") }
+            }
+        ) {
+            DatePicker(state = dateState)
+        }
+    }
+
+    if (showResetPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetPinDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.LockReset,
+                    contentDescription = null,
+                    tint = ForestGreen
+                )
+            },
+            title = {
+                Text(
+                    text = "Reset PIN Kasir Utama",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForestGreen,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Jika PIN Kasir Utama lupa atau hilang di perangkat ini, Anda bisa meresetnya kembali ke 1234 atau menetapkan PIN baru (4–6 angka).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateDark
+                    )
+                    OutlinedTextField(
+                        value = customNewPin,
+                        onValueChange = { input ->
+                            customNewPin = input.filter { it.isDigit() }.take(6)
+                            customPinError = null
+                        },
+                        label = { Text("PIN Baru (opsional, 4–6 angka)") },
+                        placeholder = { Text("Kosongkan untuk reset ke 1234") },
+                        singleLine = true,
+                        isError = customPinError != null,
+                        supportingText = customPinError?.let { err -> { Text(err) } },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_new_pin_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (customNewPin.isBlank()) {
+                            onResetCashierPinToDefault()
+                            showResetPinDialog = false
+                        } else if (customNewPin.length in 4..6) {
+                            onSetCustomCashierPin(customNewPin)
+                            showResetPinDialog = false
+                        } else {
+                            customPinError = "PIN baru harus terdiri dari 4 hingga 6 angka."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                    modifier = Modifier.testTag("admin_confirm_reset_pin_button")
+                ) {
+                    Text(if (customNewPin.isBlank()) "Reset ke 1234" else "Simpan PIN Baru")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetPinDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+}

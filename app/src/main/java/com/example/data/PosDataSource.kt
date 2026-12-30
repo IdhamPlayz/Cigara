@@ -93,3 +93,4 @@ interface PosDataSource {
 
     suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long>
 }
+

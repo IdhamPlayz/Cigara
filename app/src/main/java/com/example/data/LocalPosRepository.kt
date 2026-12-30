@@ -11,14 +11,18 @@ import com.example.model.PaymentMethod
 import com.example.model.SplitCheckoutOutcome
 import com.example.model.SplitPaymentShare
 import com.example.model.StoreSettings
+import com.example.model.SubscriptionPayment
 import com.example.model.SubscriptionStatus
+import com.example.model.TenantProfile
 import com.example.model.TransactionFeed
 import com.example.model.TransactionLineItem
 import com.example.model.TransactionRecord
+import com.example.model.VoucherToken
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -47,10 +51,218 @@ class LocalPosRepository(context: Context) : PosDataSource {
     private val menusFlow = MutableStateFlow<List<MenuItem>>(emptyList())
     private val transactionsFlow = MutableStateFlow<List<TransactionRecord>>(emptyList())
     private val expensesFlow = MutableStateFlow<List<ExpenseRecord>>(emptyList())
+    private val vouchersFlow = MutableStateFlow<List<VoucherToken>>(emptyList())
+    private val paymentsFlow = MutableStateFlow<List<SubscriptionPayment>>(emptyList())
     private val usedVoucherCodes = mutableSetOf<String>()
 
     @Volatile
     private var loaded = false
+
+    fun observeTenantProfile(): Flow<TenantProfile> = combine(
+        settingsFlow,
+        subscriptionFlow
+    ) { settings, sub ->
+        TenantProfile(
+            id = LOCAL_CASHIER_ID,
+            userId = LOCAL_CASHIER_ID,
+            ownerEmail = "Kasir Utama (Mode PIN • Lokal)",
+            storeName = settings.storeName.ifBlank { "CIGARA - COFFEE AND EATERY" },
+            createdAt = settings.createdAt ?: sub?.createdAt,
+            updatedAt = maxTimestamp(settings.updatedAt, sub?.updatedAt)
+        )
+    }
+
+    fun observeVouchers(): Flow<List<VoucherToken>> =
+        vouchersFlow.map { list ->
+            list.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+        }
+
+    fun observeSubscriptionPayments(): Flow<List<SubscriptionPayment>> =
+        paymentsFlow.map { list ->
+            list.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+        }
+
+    private fun maxTimestamp(a: Timestamp?, b: Timestamp?): Timestamp? {
+        return when {
+            a == null -> b
+            b == null -> a
+            a.toDate().time >= b.toDate().time -> a
+            else -> b
+        }
+    }
+
+    fun hasPersistedStore(): Boolean = storageFile.exists()
+
+    suspend fun ensureLoaded(): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                ensureLoadedLocked()
+            }
+        }
+    }
+
+    suspend fun snapshotForAdminSync(): Result<Triple<TenantProfile, StoreSettings, SubscriptionStatus>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                mutex.withLock {
+                    ensureLoadedLocked()
+                    val s = settingsFlow.value
+                    val sub = subscriptionFlow.value ?: defaultLocalSubscription()
+                    val profile = TenantProfile(
+                        id = LOCAL_CASHIER_ID,
+                        userId = LOCAL_CASHIER_ID,
+                        ownerEmail = "Kasir Utama (Mode PIN • Lokal)",
+                        storeName = s.storeName.ifBlank { "CIGARA - COFFEE AND EATERY" },
+                        createdAt = s.createdAt ?: sub.createdAt,
+                        updatedAt = maxTimestamp(s.updatedAt, sub.updatedAt)
+                    )
+                    Triple(profile, s, sub)
+                }
+            }
+        }
+
+    suspend fun getLocalMenusSnapshot(): List<MenuItem> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            menusFlow.value
+        }
+    }
+
+    suspend fun getLocalTransactionsSnapshot(): List<TransactionRecord> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            transactionsFlow.value
+        }
+    }
+
+    suspend fun adminExtendDays(days: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowMs = System.currentTimeMillis()
+                val nowTs = Timestamp(Date(nowMs))
+                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowMs)
+                val currentExpMs = currentSub.expiredAt?.toDate()?.time ?: nowMs
+                val baseMs = maxOf(nowMs, currentExpMs)
+                val newExpiry = Timestamp(Date(baseMs + days * 86_400_000L))
+                subscriptionFlow.value = currentSub.copy(
+                    planName = "Admin (+$days Hari)",
+                    locked = false,
+                    expiredAt = newExpiry,
+                    lastServerSyncAt = nowTs,
+                    updatedAt = nowTs
+                )
+                val payment = SubscriptionPayment(
+                    id = "pay_${UUID.randomUUID().toString().take(10)}",
+                    userId = LOCAL_CASHIER_ID,
+                    packageLabel = "Perpanjangan Admin (+$days Hari)",
+                    method = "Admin Idham Store",
+                    amount = 0L,
+                    durationDays = days,
+                    status = "PAID",
+                    referenceCode = "ADM-${nowMs.toString().takeLast(6)}",
+                    createdAt = nowTs,
+                    updatedAt = nowTs
+                )
+                paymentsFlow.value = listOf(payment) + paymentsFlow.value
+                persistLocked()
+            }
+        }
+    }
+
+    suspend fun adminSetExpiryTimestamp(expiryMs: Long): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowTs = Timestamp.now()
+                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowTs.toDate().time)
+                subscriptionFlow.value = currentSub.copy(
+                    planName = "Atur Tanggal Manual",
+                    locked = false,
+                    expiredAt = Timestamp(Date(expiryMs)),
+                    lastServerSyncAt = nowTs,
+                    updatedAt = nowTs
+                )
+                persistLocked()
+            }
+        }
+    }
+
+    suspend fun adminToggleLock(locked: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowTs = Timestamp.now()
+                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowTs.toDate().time)
+                subscriptionFlow.value = currentSub.copy(
+                    locked = locked,
+                    lastServerSyncAt = nowTs,
+                    updatedAt = nowTs
+                )
+                persistLocked()
+            }
+        }
+    }
+
+    suspend fun adminGenerateVoucher(customCode: String, durationDays: Long): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val safeDays = durationDays.coerceIn(1L, 3650L)
+                val code = customCode.trim().uppercase(Locale.US).ifBlank {
+                    CigaraVoucherCodec.generateToken(safeDays)
+                }
+                require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+                    "Kode hanya boleh huruf, angka, dan tanda hubung (-)."
+                }
+                mutex.withLock {
+                    ensureLoadedLocked()
+                    val nowTs = Timestamp.now()
+                    val voucher = VoucherToken(
+                        id = code,
+                        userId = LOCAL_CASHIER_ID,
+                        code = code,
+                        durationDays = safeDays,
+                        used = false,
+                        usedAtMs = 0L,
+                        createdAt = nowTs,
+                        updatedAt = nowTs
+                    )
+                    vouchersFlow.value = listOf(voucher) + vouchersFlow.value.filterNot { it.code == code }
+                    persistLocked()
+                    code
+                }
+            }
+        }
+
+    suspend fun adminUpdateBillingConfig(
+        priceMonthly: Long,
+        priceQuarterly: Long,
+        adminWhatsapp: String,
+        adminBankInfo: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val normalizedWa = adminWhatsapp.filter { it.isDigit() }.let { digits ->
+                when {
+                    digits.isBlank() -> "6281282845709"
+                    digits.startsWith("0") -> "62" + digits.drop(1)
+                    else -> digits
+                }
+            }.take(30)
+            mutex.withLock {
+                ensureLoadedLocked()
+                val nowTs = Timestamp.now()
+                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowTs.toDate().time)
+                subscriptionFlow.value = currentSub.copy(
+                    priceMonthly = priceMonthly.coerceAtLeast(0L),
+                    priceQuarterly = priceQuarterly.coerceAtLeast(0L),
+                    adminWhatsapp = normalizedWa,
+                    adminBankInfo = adminBankInfo.trim().ifBlank { "SeaBank : 901829066443" }.take(200),
+                    updatedAt = nowTs
+                )
+                persistLocked()
+            }
+        }
+    }
 
     override fun observeSubscription(userId: String): Flow<SubscriptionStatus?> = subscriptionFlow
 
@@ -447,14 +659,16 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
                     "Format kode voucher tidak valid."
                 }
-                val days = CigaraVoucherCodec.verifyTokenDays(code)
-                    ?: throw IllegalStateException("Kode aktivasi '$code' tidak valid. Pastikan kode dibuat dari panel Admin.")
-
                 mutex.withLock {
                     ensureLoadedLocked()
-                    if (code in usedVoucherCodes) {
+                    val matchedLocalVoucher = vouchersFlow.value.firstOrNull { it.code == code }
+                    if (code in usedVoucherCodes || matchedLocalVoucher?.used == true) {
                         throw IllegalStateException("Kode aktivasi '$code' sudah pernah digunakan.")
                     }
+                    val days = matchedLocalVoucher?.durationDays
+                        ?: CigaraVoucherCodec.verifyTokenDays(code)
+                        ?: throw IllegalStateException("Kode aktivasi '$code' tidak valid. Pastikan kode dibuat dari panel Admin.")
+
                     val nowMs = System.currentTimeMillis()
                     val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowMs)
                     val currentExpMs = currentSub.expiredAt?.toDate()?.time ?: nowMs
@@ -463,6 +677,11 @@ class LocalPosRepository(context: Context) : PosDataSource {
                     val nowTs = Timestamp(Date(nowMs))
 
                     usedVoucherCodes.add(code)
+                    if (matchedLocalVoucher != null) {
+                        vouchersFlow.value = vouchersFlow.value.map { v ->
+                            if (v.code == code) v.copy(used = true, usedAtMs = nowMs, updatedAt = nowTs) else v
+                        }
+                    }
                     subscriptionFlow.value = currentSub.copy(
                         planName = "Aktivasi Paket (+$days Hari)",
                         locked = false,
@@ -475,39 +694,6 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 }
             }
         }
-
-    override suspend fun activateDirectPayment(
-        userId: String,
-        packageLabel: String,
-        method: String,
-        amount: Long,
-        durationDays: Long,
-        referenceNote: String
-    ): Result<Long> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanDays = durationDays.coerceIn(1L, 3650L)
-            val cleanLabel = packageLabel.trim().ifBlank { "Paket +$cleanDays Hari" }.take(80)
-            mutex.withLock {
-                ensureLoadedLocked()
-                val nowMs = System.currentTimeMillis()
-                val currentSub = subscriptionFlow.value ?: defaultLocalSubscription(nowMs)
-                val currentExpMs = currentSub.expiredAt?.toDate()?.time ?: nowMs
-                val baseMs = maxOf(nowMs, currentExpMs)
-                val newExpiry = Timestamp(Date(baseMs + cleanDays * 86_400_000L))
-                val nowTs = Timestamp(Date(nowMs))
-
-                subscriptionFlow.value = currentSub.copy(
-                    planName = cleanLabel,
-                    locked = false,
-                    expiredAt = newExpiry,
-                    lastServerSyncAt = nowTs,
-                    updatedAt = nowTs
-                )
-                persistLocked()
-                cleanDays
-            }
-        }
-    }
 
     private fun defaultLocalSubscription(nowMs: Long = System.currentTimeMillis()): SubscriptionStatus {
         val nowTs = Timestamp(Date(nowMs))
@@ -675,6 +861,33 @@ class LocalPosRepository(context: Context) : PosDataSource {
             put("usedVoucherCodes", JSONArray().apply {
                 usedVoucherCodes.forEach { put(it) }
             })
+            put("vouchers", JSONArray().apply {
+                vouchersFlow.value.forEach { v ->
+                    put(JSONObject().apply {
+                        put("code", v.code)
+                        put("durationDays", v.durationDays)
+                        put("used", v.used)
+                        put("usedAtMs", v.usedAtMs)
+                        put("createdAtMs", v.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+                        put("updatedAtMs", v.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+                    })
+                }
+            })
+            put("subscriptionPayments", JSONArray().apply {
+                paymentsFlow.value.forEach { p ->
+                    put(JSONObject().apply {
+                        put("id", p.id)
+                        put("packageLabel", p.packageLabel)
+                        put("method", p.method)
+                        put("amount", p.amount)
+                        put("durationDays", p.durationDays)
+                        put("status", p.status)
+                        put("referenceCode", p.referenceCode)
+                        put("createdAtMs", p.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+                        put("updatedAtMs", p.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+                    })
+                }
+            })
             val s = settingsFlow.value
             put("settings", JSONObject().apply {
                 put("storeName", s.storeName)
@@ -802,6 +1015,39 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 val code = usedArr.optString(i)
                 if (code.isNotBlank()) usedVoucherCodes.add(code)
             }
+        }
+
+        val vouchersArr = root.optJSONArray("vouchers") ?: JSONArray()
+        vouchersFlow.value = (0 until vouchersArr.length()).map { i ->
+            val o = vouchersArr.getJSONObject(i)
+            val code = o.optString("code")
+            VoucherToken(
+                id = code,
+                userId = LOCAL_CASHIER_ID,
+                code = code,
+                durationDays = o.optLong("durationDays", 30L),
+                used = o.optBoolean("used", false),
+                usedAtMs = o.optLong("usedAtMs", 0L),
+                createdAt = Timestamp(Date(o.optLong("createdAtMs", System.currentTimeMillis()))),
+                updatedAt = Timestamp(Date(o.optLong("updatedAtMs", System.currentTimeMillis())))
+            )
+        }
+
+        val paymentsArr = root.optJSONArray("subscriptionPayments") ?: JSONArray()
+        paymentsFlow.value = (0 until paymentsArr.length()).map { i ->
+            val o = paymentsArr.getJSONObject(i)
+            SubscriptionPayment(
+                id = o.optString("id"),
+                userId = LOCAL_CASHIER_ID,
+                packageLabel = o.optString("packageLabel"),
+                method = o.optString("method"),
+                amount = o.optLong("amount", 0L),
+                durationDays = o.optLong("durationDays", 30L),
+                status = o.optString("status", "PAID"),
+                referenceCode = o.optString("referenceCode"),
+                createdAt = Timestamp(Date(o.optLong("createdAtMs", System.currentTimeMillis()))),
+                updatedAt = Timestamp(Date(o.optLong("updatedAtMs", System.currentTimeMillis())))
+            )
         }
 
         val sObj = root.optJSONObject("settings")

@@ -97,13 +97,6 @@ fun SubscriptionLockOverlay(
     isLocalPinMode: Boolean = false,
     onDismiss: () -> Unit,
     onRefreshClock: () -> Unit,
-    onConfirmDirectPayment: (
-        packageLabel: String,
-        method: String,
-        amount: Long,
-        durationDays: Long,
-        referenceNote: String
-    ) -> Unit = { _, _, _, _, _ -> },
     onRedeemVoucher: (String) -> Unit,
     onSignOut: () -> Unit
 ) {

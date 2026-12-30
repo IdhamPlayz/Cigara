@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.CigaraRepository
+import com.example.data.LocalPosRepository
 import com.example.data.NetworkMonitor
 import com.example.data.PosDataSource
 import com.example.model.BestSellerEntry
@@ -68,13 +69,28 @@ data class SubscriptionUiSummary(
     val isHMinus5Warning: Boolean = false
 )
 
+enum class DashboardNotificationType {
+    PAYMENT_SUCCESS,
+    ORDER_ADDED,
+    WARNING
+}
+
+data class DashboardNotification(
+    val id: Long,
+    val type: DashboardNotificationType,
+    val title: String,
+    val message: String,
+    val amountLabel: String = ""
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class PosViewModel(
     private val repository: PosDataSource,
     val currentUserId: String,
     val isAdminAccount: Boolean,
     private val networkMonitor: NetworkMonitor? = null,
-    val isLocalPinMode: Boolean = false
+    val isLocalPinMode: Boolean = false,
+    private val localStoreRepository: LocalPosRepository? = null
 ) : ViewModel() {
 
     private val adminRepository: CigaraRepository? = repository as? CigaraRepository
@@ -188,7 +204,23 @@ class PosViewModel(
     // --- Admin Multi-Tenant Management Streams ---
 
     val tenantsState: StateFlow<UiState<List<TenantProfile>>> = if (isAdminAccount && adminRepository != null) {
-        FlowErrorState(adminRepository.observeAllTenants(), "daftar toko")
+        val mergedFlow = if (localStoreRepository != null) {
+            combine(
+                adminRepository.observeAllTenants().catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Error observing remote tenants; keeping local PIN store visible", error)
+                    emit(emptyList())
+                },
+                localStoreRepository.observeTenantProfile()
+            ) { remote, localProfile ->
+                val filteredRemote = remote.filterNot { it.userId == LocalPosRepository.LOCAL_CASHIER_ID }
+                (listOf(localProfile) + filteredRemote)
+                    .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
+            }
+        } else {
+            adminRepository.observeAllTenants()
+        }
+        FlowErrorState(mergedFlow, "daftar toko")
     } else {
         MutableStateFlow<UiState<List<TenantProfile>>>(UiState.Success(emptyList())).asStateFlow()
     }
@@ -213,11 +245,15 @@ class PosViewModel(
 
     private val rawAdminSubscription = if (isAdminAccount && adminRepository != null) {
         adminTargetUidFlow.flatMapLatest { targetUid ->
-            if (targetUid.isBlank()) flowOf(null)
-            else adminRepository.observeSubscription(targetUid).catch { error ->
-                if (error is CancellationException) throw error
-                Log.w(TAG, "Error observing admin target subscription", error)
-                emit(null)
+            when {
+                targetUid.isBlank() -> flowOf(null)
+                targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
+                    localStoreRepository.observeSubscription(targetUid)
+                else -> adminRepository.observeSubscription(targetUid).catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Error observing admin target subscription", error)
+                    emit(null)
+                }
             }
         }
     } else {
@@ -236,8 +272,12 @@ class PosViewModel(
     val adminVouchersState: StateFlow<UiState<List<VoucherToken>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
             adminTargetUidFlow.flatMapLatest { targetUid ->
-                if (targetUid.isBlank()) flowOf(emptyList())
-                else adminRepository.observeVouchers(targetUid)
+                when {
+                    targetUid.isBlank() -> flowOf(emptyList())
+                    targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
+                        localStoreRepository.observeVouchers()
+                    else -> adminRepository.observeVouchers(targetUid)
+                }
             },
             "voucher toko"
         )
@@ -248,8 +288,12 @@ class PosViewModel(
     val adminPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
             adminTargetUidFlow.flatMapLatest { targetUid ->
-                if (targetUid.isBlank()) flowOf(emptyList())
-                else adminRepository.observeSubscriptionPayments(targetUid)
+                when {
+                    targetUid.isBlank() -> flowOf(emptyList())
+                    targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
+                        localStoreRepository.observeSubscriptionPayments()
+                    else -> adminRepository.observeSubscriptionPayments(targetUid)
+                }
             },
             "riwayat pembayaran"
         )
@@ -492,9 +536,42 @@ class PosViewModel(
     private val _activeReceiptPendingSync = MutableStateFlow(false)
     val activeReceiptPendingSync: StateFlow<Boolean> = _activeReceiptPendingSync.asStateFlow()
 
+    private val _dashboardNotification = MutableStateFlow<DashboardNotification?>(null)
+    val dashboardNotification: StateFlow<DashboardNotification?> = _dashboardNotification.asStateFlow()
+
+    private var notificationCounter = 0L
+
     init {
         initializeAndSyncServerClock()
         observeConnectivityForAutoSync()
+        if (isAdminAccount && localStoreRepository != null) {
+            loadAndMirrorLocalPinStore()
+        }
+    }
+
+    private fun loadAndMirrorLocalPinStore() {
+        val localRepo = localStoreRepository ?: return
+        viewModelScope.launch {
+            val existed = localRepo.hasPersistedStore()
+            localRepo.ensureLoaded()
+            if (existed) {
+                mirrorLocalPinSnapshotIfOnline()
+            }
+        }
+    }
+
+    private suspend fun mirrorLocalPinSnapshotIfOnline() {
+        val localRepo = localStoreRepository ?: return
+        val remoteRepo = adminRepository ?: return
+        if (!isOnline.value) return
+        val snapshot = localRepo.snapshotForAdminSync().getOrNull() ?: return
+        remoteRepo.adminSyncLocalPinTenantSnapshot(
+            profile = snapshot.first,
+            settings = snapshot.second,
+            subscription = snapshot.third
+        ).onFailure { err ->
+            Log.w(TAG, "Best-effort mirror of local PIN store skipped", err)
+        }
     }
 
     private fun observeConnectivityForAutoSync() {
@@ -544,6 +621,29 @@ class PosViewModel(
         _statusMessage.value = null
     }
 
+    private fun emitDashboardNotification(
+        type: DashboardNotificationType,
+        title: String,
+        message: String,
+        amountLabel: String = ""
+    ) {
+        notificationCounter += 1L
+        _dashboardNotification.value = DashboardNotification(
+            id = notificationCounter,
+            type = type,
+            title = title,
+            message = message,
+            amountLabel = amountLabel
+        )
+    }
+
+    fun dismissDashboardNotification(expectedId: Long? = null) {
+        val current = _dashboardNotification.value ?: return
+        if (expectedId == null || current.id == expectedId) {
+            _dashboardNotification.value = null
+        }
+    }
+
     fun setCategory(category: MenuCategory) {
         _selectedCategory.value = category
     }
@@ -573,6 +673,7 @@ class PosViewModel(
             _statusMessage.value = "Stok '${menu.name}' sedang habis."
             return
         }
+        var addedQty: Int? = null
         _cartItems.update { list ->
             val idx = list.indexOfFirst { it.menu.id == menu.id }
             if (idx >= 0) {
@@ -581,16 +682,28 @@ class PosViewModel(
                     _statusMessage.value = "Jumlah melebihi sisa stok (${menu.stock})."
                     return@update list
                 }
+                val nextQty = existing.quantity + 1
+                addedQty = nextQty
                 list.toMutableList().apply {
-                    this[idx] = existing.copy(menu = menu, quantity = existing.quantity + 1)
+                    this[idx] = existing.copy(menu = menu, quantity = nextQty)
                 }
             } else {
+                addedQty = 1
                 list + CartItem(menu = menu, quantity = 1)
             }
+        }
+        addedQty?.let { qty ->
+            emitDashboardNotification(
+                type = DashboardNotificationType.ORDER_ADDED,
+                title = "Order Ditambahkan",
+                message = "${menu.name} (${qty}x) masuk keranjang",
+                amountLabel = Formatters.rupiah(menu.sellingPrice * qty.toLong())
+            )
         }
     }
 
     fun updateCartQuantity(menuId: String, delta: Int) {
+        var incrementedItem: Pair<MenuItem, Int>? = null
         _cartItems.update { list ->
             list.mapNotNull { item ->
                 if (item.menu.id != menuId) {
@@ -603,10 +716,23 @@ class PosViewModel(
                             _statusMessage.value = "Stok maksimal untuk '${item.menu.name}' adalah ${item.menu.stock}."
                             item
                         }
-                        else -> item.copy(quantity = nextQty)
+                        else -> {
+                            if (delta > 0) {
+                                incrementedItem = item.menu to nextQty
+                            }
+                            item.copy(quantity = nextQty)
+                        }
                     }
                 }
             }
+        }
+        incrementedItem?.let { (menu, qty) ->
+            emitDashboardNotification(
+                type = DashboardNotificationType.ORDER_ADDED,
+                title = "Order Diperbarui",
+                message = "${menu.name} (${qty}x) di keranjang",
+                amountLabel = Formatters.rupiah(menu.sellingPrice * qty.toLong())
+            )
         }
     }
 
@@ -661,9 +787,18 @@ class PosViewModel(
                 _activeSplitReceipts.value = emptyList()
                 _activeReceiptPendingSync.value = outcome.queuedOffline
                 _activeReceipt.value = outcome.record
-                if (outcome.queuedOffline) {
-                    _statusMessage.value = "Transaksi disimpan offline dan otomatis tersinkron saat internet pulih."
-                } else {
+                val rec = outcome.record
+                emitDashboardNotification(
+                    type = if (outcome.queuedOffline) DashboardNotificationType.WARNING else DashboardNotificationType.PAYMENT_SUCCESS,
+                    title = if (outcome.queuedOffline) "Order Tersimpan Offline" else "Pembayaran Berhasil",
+                    message = if (outcome.queuedOffline) {
+                        "${rec.receiptNumber} • Otomatis tersinkron saat online"
+                    } else {
+                        "${rec.receiptNumber} • ${rec.paymentMethod}"
+                    },
+                    amountLabel = Formatters.rupiah(rec.totalAmount)
+                )
+                if (!outcome.queuedOffline) {
                     refreshServerClock()
                 }
             }.onFailure { err ->
@@ -759,16 +894,18 @@ class PosViewModel(
                 _activeSplitReceipts.value = emptyList()
                 _activeReceiptPendingSync.value = outcome.queuedOffline
                 _activeReceipt.value = outcome.record
-                _statusMessage.value = when {
-                    outcome.queuedOffline && remaining.isNotEmpty() ->
-                        "Split bill disimpan offline. Sisa ${remaining.sumOf { it.quantity }} item masih di keranjang."
-                    outcome.queuedOffline ->
-                        "Split bill disimpan offline dan otomatis tersinkron saat internet pulih."
-                    remaining.isNotEmpty() ->
-                        "Pembayaran split item berhasil! Sisa ${remaining.sumOf { it.quantity }} item di keranjang."
-                    else ->
-                        "Seluruh item pesanan telah lunas dibayar!"
-                }
+                val rec = outcome.record
+                val remainingCount = remaining.sumOf { it.quantity }
+                emitDashboardNotification(
+                    type = if (outcome.queuedOffline) DashboardNotificationType.WARNING else DashboardNotificationType.PAYMENT_SUCCESS,
+                    title = if (outcome.queuedOffline) "Split Bill Tersimpan Offline" else "Pembayaran Split Item Berhasil",
+                    message = if (remainingCount > 0) {
+                        "${rec.receiptNumber} • Sisa $remainingCount item di keranjang"
+                    } else {
+                        "${rec.receiptNumber} • Seluruh pesanan lunas"
+                    },
+                    amountLabel = Formatters.rupiah(rec.totalAmount)
+                )
                 if (!outcome.queuedOffline) {
                     refreshServerClock()
                 }
@@ -813,10 +950,14 @@ class PosViewModel(
                 _activeSplitReceipts.value = outcome.records
                 _activeReceiptPendingSync.value = outcome.queuedOffline
                 _activeReceipt.value = outcome.records.firstOrNull()
-                if (outcome.queuedOffline) {
-                    _statusMessage.value = "Split bill (${outcome.records.size} struk) disimpan offline dan tersinkron saat internet pulih."
-                } else {
-                    _statusMessage.value = "Split bill ${outcome.records.size} bagian berhasil diproses!"
+                val totalPaid = outcome.records.sumOf { it.totalAmount }
+                emitDashboardNotification(
+                    type = if (outcome.queuedOffline) DashboardNotificationType.WARNING else DashboardNotificationType.PAYMENT_SUCCESS,
+                    title = if (outcome.queuedOffline) "Split Bill Tersimpan Offline" else "Pembayaran Split Bill Berhasil",
+                    message = "${outcome.records.size} struk split telah diproses",
+                    amountLabel = Formatters.rupiah(totalPaid)
+                )
+                if (!outcome.queuedOffline) {
                     refreshServerClock()
                 }
             }.onFailure { err ->
@@ -973,41 +1114,17 @@ class PosViewModel(
             _isBusy.value = true
             repository.redeemVoucherCode(currentUserId, code)
                 .onSuccess { days ->
-                    _statusMessage.value = "Aktivasi berhasil! Masa aktif bertambah +$days hari."
+                    emitDashboardNotification(
+                        type = DashboardNotificationType.PAYMENT_SUCCESS,
+                        title = "Voucher Diaktifkan",
+                        message = "Masa aktif kasir bertambah +$days hari"
+                    )
                     refreshServerClock()
                     onSuccess()
                 }
                 .onFailure {
                     _statusMessage.value = it.localizedMessage ?: "Kode voucher gagal digunakan."
                 }
-            _isBusy.value = false
-        }
-    }
-
-    fun activateDirectPayment(
-        packageLabel: String,
-        method: String,
-        amount: Long,
-        durationDays: Long,
-        referenceNote: String = "",
-        onSuccess: () -> Unit = {}
-    ) {
-        viewModelScope.launch {
-            _isBusy.value = true
-            repository.activateDirectPayment(
-                userId = currentUserId,
-                packageLabel = packageLabel,
-                method = method,
-                amount = amount,
-                durationDays = durationDays,
-                referenceNote = referenceNote
-            ).onSuccess { days ->
-                _statusMessage.value = "Pembayaran $method dikonfirmasi! Paket aktif bertambah +$days hari."
-                refreshServerClock()
-                onSuccess()
-            }.onFailure { err ->
-                _statusMessage.value = err.localizedMessage ?: "Gagal mengaktifkan paket pembayaran."
-            }
             _isBusy.value = false
         }
     }
@@ -1032,7 +1149,14 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repo.adminExtendDays(targetUid, days)
+            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+                localStoreRepository.adminExtendDays(days).also {
+                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
+                }
+            } else {
+                repo.adminExtendDays(targetUid, days)
+            }
+            result
                 .onSuccess {
                     _statusMessage.value = "Masa aktif ditambah +$days hari."
                     refreshServerClock()
@@ -1047,7 +1171,14 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repo.adminSetExpiryTimestamp(targetUid, expiryMs)
+            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+                localStoreRepository.adminSetExpiryTimestamp(expiryMs).also {
+                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
+                }
+            } else {
+                repo.adminSetExpiryTimestamp(targetUid, expiryMs)
+            }
+            result
                 .onSuccess {
                     _statusMessage.value = "Tanggal jatuh tempo diperbarui."
                     refreshServerClock()
@@ -1062,7 +1193,14 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repo.adminToggleLock(targetUid, locked)
+            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+                localStoreRepository.adminToggleLock(locked).also {
+                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
+                }
+            } else {
+                repo.adminToggleLock(targetUid, locked)
+            }
+            result
                 .onSuccess {
                     _statusMessage.value = if (locked) "Akses kasir dikunci paksa (Suspended)." else "Akses kasir dibuka kembali."
                     refreshServerClock()
@@ -1077,7 +1215,12 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repo.adminGenerateVoucher(targetUid, customCode, durationDays)
+            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+                localStoreRepository.adminGenerateVoucher(customCode, durationDays)
+            } else {
+                repo.adminGenerateVoucher(targetUid, customCode, durationDays)
+            }
+            result
                 .onSuccess { code ->
                     _statusMessage.value = "Kode token '$code' (+$durationDays hari) dibuat!"
                 }
@@ -1091,7 +1234,14 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            repo.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+                localStoreRepository.adminUpdateBillingConfig(priceMonthly, priceQuarterly, whatsapp, bankInfo).also {
+                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
+                }
+            } else {
+                repo.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+            }
+            result
                 .onSuccess { _statusMessage.value = "Konfigurasi harga & WA Admin diperbarui." }
                 .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui konfigurasi." }
             _isBusy.value = false
@@ -1103,9 +1253,13 @@ class PosViewModel(
         viewModelScope.launch {
             _isBusy.value = true
             val tenants = (tenantsState.value as? UiState.Success)?.data.orEmpty()
+            val localMenus = localStoreRepository?.getLocalMenusSnapshot().orEmpty()
+            val localTxs = localStoreRepository?.getLocalTransactionsSnapshot().orEmpty()
             repo.exportAllDatabaseBackupCsv(
                 tenants = tenants,
-                fallbackStoreName = settingsState.value.storeName
+                fallbackStoreName = settingsState.value.storeName,
+                localMenus = localMenus,
+                localTransactions = localTxs
             ).onSuccess { backup ->
                 onReady(backup)
             }.onFailure { err ->

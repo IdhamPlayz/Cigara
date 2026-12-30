@@ -990,6 +990,7 @@ class CigaraRepository(
         changeAmount = changeAmount,
         createdAt = Timestamp(Date(createdAtMs))
     )
+
     override suspend fun checkoutSplitShares(
         userId: String,
         cartItems: List<CartItem>,
@@ -1441,4 +1442,516 @@ class CigaraRepository(
      * Redeems a single-use activation code atomically using Firestore Transaction + Server Time.
      */
     override suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long> {
-    
+        val code = rawCode.trim().uppercase(Locale.US)
+        val voucherRef = userRoot(userId).collection("vouchers").document(code)
+        val subRef = userRoot(userId).collection("subscription").document("current")
+        val payRef = userRoot(userId).collection("subscription_payments").document()
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+                "Format kode voucher tidak valid."
+            }
+            val serverNowMs = probeServerTime(uid).getOrThrow()
+
+            val addedDays = db.runTransaction { transaction ->
+                val vSnap = transaction.get(voucherRef)
+                if (!vSnap.exists()) {
+                    throw IllegalStateException("Kode aktivasi '$code' tidak ditemukan.")
+                }
+                val alreadyUsed = vSnap.getBoolean("used") ?: true
+                if (alreadyUsed) {
+                    throw IllegalStateException("Kode aktivasi '$code' sudah pernah digunakan.")
+                }
+                val days = (vSnap.getLong("durationDays") ?: 30L).coerceAtLeast(1L)
+                val subSnap = transaction.get(subRef)
+                val currentExpMs = subSnap.getTimestamp("expiredAt")?.toDate()?.time ?: serverNowMs
+                val baseMs = maxOf(serverNowMs, currentExpMs)
+                val newExpiry = Timestamp(Date(baseMs + days * 86_400_000L))
+
+                transaction.update(
+                    voucherRef,
+                    mapOf(
+                        "used" to true,
+                        "usedAtMs" to serverNowMs,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                transaction.update(
+                    subRef,
+                    mapOf(
+                        "planName" to "Aktivasi Voucher (+$days Hari)",
+                        "locked" to false,
+                        "expiredAt" to newExpiry,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                transaction.set(
+                    payRef,
+                    mapOf(
+                        "userId" to uid,
+                        "packageLabel" to "Voucher $code (+$days Hari)",
+                        "method" to "Voucher Aktivasi",
+                        "amount" to 0L,
+                        "durationDays" to days,
+                        "status" to "PAID",
+                        "referenceCode" to code,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                days
+            }.await()
+
+            Result.success(addedDays)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, voucherRef.path)
+            Result.failure(e)
+        }
+    }
+
+    // --- ADMIN OPERATIONS (idhamajja1122@gmail.com) ---
+
+    suspend fun adminExtendDays(targetUserId: String, days: Long): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
+        val payRef = userRoot(targetUserId).collection("subscription_payments").document()
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+
+            // Probe authoritative server clock directly on target store subscription doc
+            val initialSnap = subRef.get(Source.SERVER).await()
+            if (!initialSnap.exists()) {
+                throw IllegalStateException("Data langganan toko belum tersedia.")
+            }
+            subRef.update(
+                mapOf(
+                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            val syncedSnap = subRef.get(Source.SERVER).await()
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val serverNowMs = syncedSnap.getTimestamp("lastServerSyncAt", est)?.toDate()?.time
+                ?: syncedSnap.getTimestamp("updatedAt", est)?.toDate()?.time
+                ?: System.currentTimeMillis()
+
+            db.runTransaction { transaction ->
+                val snap = transaction.get(subRef)
+                val currentExpMs = snap.getTimestamp("expiredAt")?.toDate()?.time ?: serverNowMs
+                val baseMs = maxOf(serverNowMs, currentExpMs)
+                val newExpiry = Timestamp(Date(baseMs + days * 86_400_000L))
+                transaction.update(
+                    subRef,
+                    mapOf(
+                        "planName" to "Admin (+$days Hari)",
+                        "locked" to false,
+                        "expiredAt" to newExpiry,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                transaction.set(
+                    payRef,
+                    mapOf(
+                        "userId" to targetUserId,
+                        "packageLabel" to "Perpanjangan Admin (+$days Hari)",
+                        "method" to "Admin Idham Store",
+                        "amount" to 0L,
+                        "durationDays" to days,
+                        "status" to "PAID",
+                        "referenceCode" to "ADM-${System.currentTimeMillis().toString().takeLast(6)}",
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, subRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminSetExpiryTimestamp(targetUserId: String, expiryMs: Long): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            subRef.update(
+                mapOf(
+                    "planName" to "Atur Tanggal Manual",
+                    "locked" to false,
+                    "expiredAt" to Timestamp(Date(expiryMs)),
+                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, subRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminToggleLock(targetUserId: String, locked: Boolean): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            subRef.update(
+                mapOf(
+                    "locked" to locked,
+                    "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, subRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminGenerateVoucher(targetUserId: String, customCode: String, durationDays: Long): Result<String> {
+        val code = customCode.trim().uppercase(Locale.US).ifBlank {
+            CigaraVoucherCodec.generateToken(durationDays)
+        }
+        val docRef = userRoot(targetUserId).collection("vouchers").document(code)
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
+                "Kode hanya boleh huruf, angka, dan tanda hubung (-)."
+            }
+            docRef.set(
+                mapOf(
+                    "userId" to targetUserId,
+                    "code" to code,
+                    "durationDays" to durationDays.coerceIn(1L, 3650L),
+                    "used" to false,
+                    "usedAtMs" to 0L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(code)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminUpdateBillingConfig(
+        targetUserId: String,
+        priceMonthly: Long,
+        priceQuarterly: Long,
+        adminWhatsapp: String,
+        adminBankInfo: String
+    ): Result<Unit> {
+        val subRef = userRoot(targetUserId).collection("subscription").document("current")
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            val normalizedWa = adminWhatsapp.filter { it.isDigit() }.let { digits ->
+                when {
+                    digits.isBlank() -> "6281282845709"
+                    digits.startsWith("0") -> "62" + digits.drop(1)
+                    else -> digits
+                }
+            }.take(30)
+            subRef.update(
+                mapOf(
+                    "priceMonthly" to priceMonthly.coerceAtLeast(0L),
+                    "priceQuarterly" to priceQuarterly.coerceAtLeast(0L),
+                    "adminWhatsapp" to normalizedWa,
+                    "adminBankInfo" to adminBankInfo.trim().ifBlank { "SeaBank : 901829066443" }.take(200),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, subRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminSyncLocalPinTenantSnapshot(
+        profile: TenantProfile,
+        settings: StoreSettings,
+        subscription: SubscriptionStatus
+    ): Result<Unit> {
+        val targetId = profile.userId.ifBlank { LocalPosRepository.LOCAL_CASHIER_ID }
+        val tenantRef = userRoot(targetId)
+        val settingsRef = tenantRef.collection("settings").document("store")
+        val subRef = tenantRef.collection("subscription").document("current")
+        return try {
+            requireUserId()
+            requireAdmin()
+
+            val cleanStoreName = settings.storeName.trim().ifBlank { "CIGARA - COFFEE AND EATERY" }.take(100)
+            val cleanOwnerEmail = profile.ownerEmail.trim().ifBlank { "Kasir Utama (Mode PIN • Lokal)" }.take(120)
+
+            val tenantSnap = tenantRef.get(Source.SERVER).await()
+            if (!tenantSnap.exists()) {
+                tenantRef.set(
+                    mapOf(
+                        "userId" to targetId,
+                        "ownerEmail" to cleanOwnerEmail,
+                        "storeName" to cleanStoreName,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                tenantRef.update(
+                    mapOf(
+                        "ownerEmail" to cleanOwnerEmail,
+                        "storeName" to cleanStoreName,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            val settingsSnap = settingsRef.get(Source.SERVER).await()
+            if (!settingsSnap.exists()) {
+                settingsRef.set(
+                    mapOf(
+                        "userId" to targetId,
+                        "storeName" to cleanStoreName,
+                        "storeAddress" to settings.storeAddress.trim().take(200),
+                        "storePhone" to settings.storePhone.trim().take(40),
+                        "cashierName" to settings.cashierName.trim().ifBlank { "Kasir Utama" }.take(60),
+                        "receiptFooter" to settings.receiptFooter.trim().take(250),
+                        "taxEnabled" to settings.taxEnabled,
+                        "taxPercent" to settings.taxPercent.coerceIn(0L, 50L),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                settingsRef.update(
+                    mapOf(
+                        "storeName" to cleanStoreName,
+                        "storeAddress" to settings.storeAddress.trim().take(200),
+                        "storePhone" to settings.storePhone.trim().take(40),
+                        "cashierName" to settings.cashierName.trim().ifBlank { "Kasir Utama" }.take(60),
+                        "receiptFooter" to settings.receiptFooter.trim().take(250),
+                        "taxEnabled" to settings.taxEnabled,
+                        "taxPercent" to settings.taxPercent.coerceIn(0L, 50L),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            val cleanPlan = subscription.planName.trim().ifBlank { "Trial 7 Hari" }.take(80)
+            val cleanWa = subscription.adminWhatsapp.filter { it.isDigit() }.let { digits ->
+                when {
+                    digits.length < 5 -> "6281282845709"
+                    digits.startsWith("0") -> "62" + digits.drop(1)
+                    else -> digits
+                }
+            }.take(30)
+            val cleanBank = subscription.adminBankInfo.trim().ifBlank { "SeaBank : 901829066443" }.take(200)
+            val expTs = subscription.expiredAt ?: Timestamp(Date(System.currentTimeMillis() + 7L * 86_400_000L))
+
+            val subSnap = subRef.get(Source.SERVER).await()
+            if (!subSnap.exists()) {
+                subRef.set(
+                    mapOf(
+                        "userId" to targetId,
+                        "planName" to cleanPlan,
+                        "locked" to subscription.locked,
+                        "expiredAt" to expTs,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "priceMonthly" to subscription.priceMonthly.coerceIn(0L, 100_000_000L),
+                        "priceQuarterly" to subscription.priceQuarterly.coerceIn(0L, 300_000_000L),
+                        "adminWhatsapp" to cleanWa,
+                        "adminBankInfo" to cleanBank,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                subRef.update(
+                    mapOf(
+                        "planName" to cleanPlan,
+                        "locked" to subscription.locked,
+                        "expiredAt" to expTs,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "priceMonthly" to subscription.priceMonthly.coerceIn(0L, 100_000_000L),
+                        "priceQuarterly" to subscription.priceQuarterly.coerceIn(0L, 300_000_000L),
+                        "adminWhatsapp" to cleanWa,
+                        "adminBankInfo" to cleanBank,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, tenantRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun exportAllDatabaseBackupCsv(
+        tenants: List<TenantProfile>,
+        fallbackStoreName: String,
+        localMenus: List<MenuItem> = emptyList(),
+        localTransactions: List<TransactionRecord> = emptyList()
+    ): Result<DatabaseBackupResult> {
+        return try {
+            val uid = requireUserId()
+            requireAdmin()
+
+            val targetStores = if (tenants.isNotEmpty()) {
+                tenants
+            } else {
+                listOf(
+                    TenantProfile(
+                        userId = uid,
+                        storeName = fallbackStoreName.ifBlank { "CIGARA - COFFEE AND EATERY" }
+                    )
+                )
+            }
+
+            val est = DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val fileStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+            val allMenus = mutableListOf<Pair<TenantProfile, MenuItem>>()
+            val allTransactions = mutableListOf<Pair<TenantProfile, TransactionRecord>>()
+
+            for (store in targetStores) {
+                if (store.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                    localMenus.forEach { allMenus += store to it }
+                    localTransactions.forEach { allTransactions += store to it }
+                    continue
+                }
+                val menuSnap = userRoot(store.userId)
+                    .collection("menus")
+                    .orderBy("name", Query.Direction.ASCENDING)
+                    .get(Source.DEFAULT)
+                    .await()
+                val storeMenus = menuSnap.toObjects(MenuItem::class.java, est)
+                storeMenus.forEach { allMenus += store to it }
+
+                val txSnap = userRoot(store.userId)
+                    .collection("transactions")
+                    .orderBy("createdAt", Query.Direction.DESCENDING)
+                    .get(Source.DEFAULT)
+                    .await()
+                val storeTxs = txSnap.toObjects(TransactionRecord::class.java, est)
+                storeTxs.forEach { allTransactions += store to it }
+            }
+
+            val csv = buildString {
+                append('\uFEFF')
+                appendLine("# CIGARA POS DATABASE BACKUP")
+                appendLine("exported_at,total_stores,total_menus,total_transactions")
+                appendLine(
+                    listOf(
+                        isoFormat.format(Date()),
+                        targetStores.size.toString(),
+                        allMenus.size.toString(),
+                        allTransactions.size.toString()
+                    ).joinToString(",") { csvEscape(it) }
+                )
+                appendLine()
+                appendLine("# MENU DATA")
+                appendLine("store_name,store_user_id,menu_id,name,category,cost_price,selling_price,stock,available,image_uri,updated_at")
+                for ((store, menu) in allMenus) {
+                    val updatedAtStr = menu.updatedAt?.toDate()?.let { isoFormat.format(it) } ?: ""
+                    appendLine(
+                        listOf(
+                            store.storeName,
+                            store.userId,
+                            menu.id,
+                            menu.name,
+                            menu.category,
+                            menu.costPrice.toString(),
+                            menu.sellingPrice.toString(),
+                            menu.stock.toString(),
+                            menu.available.toString(),
+                            menu.imageUri,
+                            updatedAtStr
+                        ).joinToString(",") { csvEscape(it) }
+                    )
+                }
+                appendLine()
+                appendLine("# TRANSACTION DATA")
+                appendLine("store_name,store_user_id,transaction_id,receipt_number,cashier_name,order_type,table_number,payment_method,subtotal,discount_label,discount_amount,tax_amount,total_amount,total_cost,cash_received,change_amount,items_summary,created_at")
+                for ((store, tx) in allTransactions) {
+                    val createdAtStr = tx.createdAt?.toDate()?.let { isoFormat.format(it) } ?: ""
+                    val itemsSummary = tx.items.joinToString("; ") { line ->
+                        val noteSuffix = if (line.note.isNotBlank()) " [${line.note}]" else ""
+                        "${line.quantity}x ${line.name} (${line.unitPrice})$noteSuffix"
+                    }
+                    appendLine(
+                        listOf(
+                            store.storeName,
+                            store.userId,
+                            tx.id,
+                            tx.receiptNumber,
+                            tx.cashierName,
+                            tx.orderType,
+                            tx.tableNumber,
+                            tx.paymentMethod,
+                            tx.subtotal.toString(),
+                            tx.discountLabel,
+                            tx.discountAmount.toString(),
+                            tx.taxAmount.toString(),
+                            tx.totalAmount.toString(),
+                            tx.totalCost.toString(),
+                            tx.cashReceived.toString(),
+                            tx.changeAmount.toString(),
+                            itemsSummary,
+                            createdAtStr
+                        ).joinToString(",") { csvEscape(it) }
+                    )
+                }
+            }
+
+            Result.success(
+                DatabaseBackupResult(
+                    fileName = "cigara_pos_backup_$fileStamp.csv",
+                    csvContent = csv,
+                    menuCount = allMenus.size,
+                    transactionCount = allTransactions.size,
+                    storeCount = targetStores.size
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, "users/*/backup")
+            Result.failure(e)
+        }
+    }
+
+    private fun csvEscape(raw: String): String {
+        val clean = raw.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
+        val needsQuotes = clean.contains(',') || clean.contains('"') || clean.startsWith(' ') || clean.endsWith(' ')
+        return if (needsQuotes) "\"${clean.replace("\"", "\"\"")}\"" else clean
+    }
+}
