@@ -33,9 +33,11 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.LockReset
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Storefront
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -73,6 +75,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.LocalPosRepository
 import com.example.model.DatabaseBackupResult
 import com.example.model.Formatters
 import com.example.model.SubscriptionPayment
@@ -118,7 +121,9 @@ fun AdminDashboardScreen(
     onGenerateVoucher: (customCode: String, durationDays: Long) -> Unit,
     onUpdateBillingConfig: (priceMonthly: Long, priceQuarterly: Long, whatsapp: String, bankInfo: String) -> Unit,
     onDownloadBackup: (onReady: (DatabaseBackupResult) -> Unit) -> Unit,
-    onBackupFeedback: (String) -> Unit
+    onBackupFeedback: (String) -> Unit,
+    onResetCashierPinToDefault: () -> Unit = {},
+    onSetCustomCashierPin: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -156,6 +161,9 @@ fun AdminDashboardScreen(
     val sub = subscriptionSummary.status
     val selectedUid = selectedTenant?.userId.orEmpty()
     var showDatePicker by remember { mutableStateOf(false) }
+    var showResetPinDialog by remember { mutableStateOf(false) }
+    var customNewPin by remember { mutableStateOf("") }
+    var customPinError by remember { mutableStateOf<String?>(null) }
     var customVoucherCode by remember { mutableStateOf("") }
     var voucherDaysText by remember { mutableStateOf("30") }
 
@@ -388,7 +396,7 @@ fun AdminDashboardScreen(
                             val tenants = tenantsState.data
                             if (tenants.isEmpty()) {
                                 Text(
-                                    text = "Belum ada toko klien yang masuk. Saat pengguna login dengan Google di aplikasi mereka, tokonya akan otomatis muncul di sini.",
+                                    text = "Belum ada toko klien yang masuk. Toko dari Mode Kasir PIN maupun pengguna yang login dengan Google akan otomatis muncul di sini.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = SlateMuted
                                 )
@@ -397,6 +405,7 @@ fun AdminDashboardScreen(
                                     tenants.forEach { tenant ->
                                         val isSelected = tenant.userId == selectedTenant?.userId
                                         val isSelfAdmin = tenant.userId == currentUserId
+                                        val isLocalPin = tenant.userId == LocalPosRepository.LOCAL_CASHIER_ID
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
                                             color = if (isSelected) ForestGreenSoft else SoftSurface,
@@ -426,7 +435,8 @@ fun AdminDashboardScreen(
                                                             color = if (isSelected) ForestGreenDark else SlateDark,
                                                             fontWeight = FontWeight.Bold,
                                                             maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
                                                         )
                                                         if (isSelfAdmin) {
                                                             Surface(color = RosePinkSoft, shape = RoundedCornerShape(6.dp)) {
@@ -434,6 +444,19 @@ fun AdminDashboardScreen(
                                                                     text = "Akun Admin",
                                                                     style = MaterialTheme.typography.labelSmall,
                                                                     color = SlateDark,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        } else if (isLocalPin) {
+                                                            Surface(
+                                                                color = if (isSelected) PureWhite else ForestGreenSoft,
+                                                                shape = RoundedCornerShape(6.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = "Kasir PIN",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = ForestGreenDark,
+                                                                    fontWeight = FontWeight.SemiBold,
                                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                                 )
                                                             }
@@ -590,6 +613,37 @@ fun AdminDashboardScreen(
                             Text(
                                 text = if (isCurrentlyLocked) "Buka Kunci (Aktifkan Kasir)" else "Kunci Paksa (Suspend)",
                                 fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                            OutlinedButton(
+                                onClick = {
+                                    customNewPin = ""
+                                    customPinError = null
+                                    showResetPinDialog = true
+                                },
+                                enabled = !isBusy,
+                                border = BorderStroke(1.25.dp, ForestGreen),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = ForestGreenDark),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("admin_reset_cashier_pin_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LockReset,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Reset PIN Kasir Utama", fontWeight = FontWeight.Bold)
+                            }
+                        } else {
+                            Text(
+                                text = "Catatan: Password akun Google klien dikelola langsung oleh Google. Reset PIN hanya berlaku untuk toko Mode Kasir PIN.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SlateMuted
                             )
                         }
                     }
@@ -846,5 +900,75 @@ fun AdminDashboardScreen(
         ) {
             DatePicker(state = dateState)
         }
+    }
+
+    if (showResetPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetPinDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.LockReset,
+                    contentDescription = null,
+                    tint = ForestGreen
+                )
+            },
+            title = {
+                Text(
+                    text = "Reset PIN Kasir Utama",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = ForestGreen,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Jika PIN Kasir Utama lupa atau hilang di perangkat ini, Anda bisa meresetnya kembali ke 1234 atau menetapkan PIN baru (4–6 angka).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateDark
+                    )
+                    OutlinedTextField(
+                        value = customNewPin,
+                        onValueChange = { input ->
+                            customNewPin = input.filter { it.isDigit() }.take(6)
+                            customPinError = null
+                        },
+                        label = { Text("PIN Baru (opsional, 4–6 angka)") },
+                        placeholder = { Text("Kosongkan untuk reset ke 1234") },
+                        singleLine = true,
+                        isError = customPinError != null,
+                        supportingText = customPinError?.let { err -> { Text(err) } },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("admin_new_pin_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (customNewPin.isBlank()) {
+                            onResetCashierPinToDefault()
+                            showResetPinDialog = false
+                        } else if (customNewPin.length in 4..6) {
+                            onSetCustomCashierPin(customNewPin)
+                            showResetPinDialog = false
+                        } else {
+                            customPinError = "PIN baru harus terdiri dari 4 hingga 6 angka."
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                    modifier = Modifier.testTag("admin_confirm_reset_pin_button")
+                ) {
+                    Text(if (customNewPin.isBlank()) "Reset ke 1234" else "Simpan PIN Baru")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetPinDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
     }
 }
