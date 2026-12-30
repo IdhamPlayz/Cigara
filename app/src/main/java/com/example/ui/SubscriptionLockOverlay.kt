@@ -278,7 +278,7 @@ fun SubscriptionLockOverlay(
                 )
 
                 // Payment Method Selection (QRIS / Transfer Bank -> Aktivasi Langsung)
-                Text("Pilih Metode Pembayaran (Langsung Aktif)", style = MaterialTheme.typography.titleSmall, color = ForestGreen)
+                Text("Pilih Metode Pembayaran (Aktivasi via Admin)", style = MaterialTheme.typography.titleSmall, color = ForestGreen)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
