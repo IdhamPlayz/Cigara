@@ -1633,6 +1633,7 @@ class CigaraRepository(
                         "planName" to "Aktivasi Voucher (+$days Hari)",
                         "locked" to false,
                         "expiredAt" to newExpiry,
+                        "lastVoucherCode" to code,
                         "lastServerSyncAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )

@@ -98,6 +98,7 @@ data class SubscriptionStatus(
     val priceQuarterly: Long = 400_000L,
     val adminWhatsapp: String = "6281282845709",
     val adminBankInfo: String = "SeaBank : 901829066443",
+    val lastVoucherCode: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

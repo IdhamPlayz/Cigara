@@ -40,6 +40,7 @@
         "priceQuarterly": { "type": "integer", "description": "3-month renewal price in IDR." },
         "adminWhatsapp": { "type": "string", "description": "Admin WhatsApp number for manual confirmation." },
         "adminBankInfo": { "type": "string", "description": "Bank transfer details displayed on lock screen." },
+        "lastVoucherCode": { "type": "string", "description": "Optional latest redeemed voucher code bound to server-side rules verification." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
       },

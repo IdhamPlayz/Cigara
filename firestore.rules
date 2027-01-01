@@ -71,7 +71,17 @@ service cloud.firestore {
              data.priceMonthly is int && data.priceMonthly >= 0 && data.priceMonthly <= 100000000 &&
              data.priceQuarterly is int && data.priceQuarterly >= 0 && data.priceQuarterly <= 300000000 &&
              data.adminWhatsapp is string && data.adminWhatsapp.size() >= 5 && data.adminWhatsapp.size() <= 30 &&
-             data.adminBankInfo is string && data.adminBankInfo.size() >= 3 && data.adminBankInfo.size() <= 200;
+             data.adminBankInfo is string && data.adminBankInfo.size() >= 3 && data.adminBankInfo.size() <= 200 &&
+             (!('lastVoucherCode' in data) || (data.lastVoucherCode is string && data.lastVoucherCode.size() >= 4 && data.lastVoucherCode.size() <= 40));
+    }
+
+    function isValidVoucherRedemption(userId, existingData, incomingData) {
+      return ('lastVoucherCode' in incomingData) &&
+             isValidId(incomingData.lastVoucherCode) &&
+             exists(/databases/$(database)/documents/users/$(userId)/vouchers/$(incomingData.lastVoucherCode)) &&
+             get(/databases/$(database)/documents/users/$(userId)/vouchers/$(incomingData.lastVoucherCode)).data.used == false &&
+             getAfter(/databases/$(database)/documents/users/$(userId)/vouchers/$(incomingData.lastVoucherCode)).data.used == true &&
+             incomingData.expiredAt <= (existingData.expiredAt > request.time ? existingData.expiredAt : request.time) + duration.value(get(/databases/$(database)/documents/users/$(userId)/vouchers/$(incomingData.lastVoucherCode)).data.durationDays, 'd') + duration.value(5, 'm');
     }
 
     function isValidStoreSettings(data, userId) {
@@ -222,8 +232,10 @@ service cloud.firestore {
                          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'priceMonthly', 'priceQuarterly', 'adminWhatsapp', 'adminBankInfo', 'updatedAt'])) ||
                          // Store owner / authorized member server-timestamp probe
                          ((isOwner(userId) || isAuthorizedStoreMember(userId)) && incoming().diff(existing()).affectedKeys().hasOnly(['lastServerSyncAt', 'updatedAt'])) ||
-                         // Store owner / authorized member voucher redemption
-                         ((isOwner(userId) || isAuthorizedStoreMember(userId)) && incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'updatedAt']))
+                         // Store owner / authorized member voucher redemption (strictly bound to unused Admin voucher)
+                         ((isOwner(userId) || isAuthorizedStoreMember(userId)) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'updatedAt', 'lastVoucherCode']) &&
+                          isValidVoucherRedemption(userId, existing(), incoming()))
                        );
       allow delete: if false;
     }
@@ -336,8 +348,26 @@ service cloud.firestore {
                        incoming().keys().hasAll(['userId', 'packageLabel', 'method', 'amount', 'durationDays', 'status', 'referenceCode', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'packageLabel', 'method', 'amount', 'durationDays', 'status', 'referenceCode', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
-                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
-      allow update: if isStoreReader(userId) &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       (
+                         isAdmin() ||
+                         incoming().status == 'PENDING' ||
+                         (
+                           paymentId == 'pay_trial_init' &&
+                           incoming().status == 'PAID' &&
+                           incoming().referenceCode == 'TRIAL-INIT' &&
+                           incoming().amount == 0 &&
+                           incoming().durationDays == 7
+                         ) ||
+                         (
+                           incoming().status == 'PAID' &&
+                           isValidId(incoming().referenceCode) &&
+                           exists(/databases/$(database)/documents/users/$(userId)/vouchers/$(incoming().referenceCode)) &&
+                           get(/databases/$(database)/documents/users/$(userId)/vouchers/$(incoming().referenceCode)).data.used == false &&
+                           getAfter(/databases/$(database)/documents/users/$(userId)/vouchers/$(incoming().referenceCode)).data.used == true
+                         )
+                       );
+      allow update: if isAdmin() &&
                        isValidId(paymentId) &&
                        isValidSubscriptionPayment(incoming(), userId) &&
                        existing().status == 'PENDING' &&
