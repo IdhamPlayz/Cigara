@@ -91,8 +91,6 @@ jobs:
           VERSION_CODE="$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/' || echo '3')"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
           echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
-          VERSIONED_APK="Cigara-POS-v${VERSION_NAME}.apk"
-          echo "VERSIONED_APK=$VERSIONED_APK" >> "$GITHUB_ENV"
 
           if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > my-upload-key.jks
@@ -119,15 +117,12 @@ jobs:
             gradle :app:assembleDebug --no-daemon
             cp app/build/outputs/apk/debug/app-debug.apk Cigara-POS.apk
           fi
-          cp Cigara-POS.apk "$VERSIONED_APK"
 
       - name: Upload APK as Workflow Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Cigara-POS-APK
-          path: |
-            Cigara-POS.apk
-            Cigara-POS-v*.apk
+          path: Cigara-POS.apk
           retention-days: 30
 
       - name: Publish APK to GitHub Releases
@@ -150,10 +145,14 @@ jobs:
           NOTES="Build otomatis pada ${BUILD_TIME} | Versi ${VERSION_NAME} (${VERSION_CODE}) | Commit ${GITHUB_SHA::7} (${GITHUB_REF_NAME})."
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" Cigara-POS.apk "$VERSIONED_APK" --clobber
+            OLD_ASSETS="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name' | grep '^Cigara-POS-v.*\.apk$' || true)"
+            for old_asset in $OLD_ASSETS; do
+              gh release delete-asset "$TAG_NAME" "$old_asset" --yes || true
+            done
+            gh release upload "$TAG_NAME" Cigara-POS.apk --clobber
             gh release edit "$TAG_NAME" --title "$TITLE" --notes "$NOTES" --latest
           else
-            gh release create "$TAG_NAME" Cigara-POS.apk "$VERSIONED_APK" \
+            gh release create "$TAG_NAME" Cigara-POS.apk \
               --title "$TITLE" \
               --notes "$NOTES" \
               --target "$GITHUB_SHA" \
