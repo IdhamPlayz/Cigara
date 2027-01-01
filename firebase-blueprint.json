@@ -62,6 +62,7 @@
         "cashierPinLength": { "type": "integer", "description": "Optional cashier PIN digit length (4-6)." },
         "cashierPinEnabled": { "type": "boolean", "description": "Optional toggle for daily PIN lock screen on linked device." },
         "cashierPinUpdatedAtMs": { "type": "integer", "description": "Epoch millis of latest cashier PIN change or admin reset." },
+        "qrisImageBase64": { "type": "string", "description": "Optional compressed Base64 JPEG of the cafe owner's payment QRIS image (max 250000 chars)." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

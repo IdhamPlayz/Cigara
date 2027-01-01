@@ -118,6 +118,7 @@ data class StoreSettings(
     val cashierPinLength: Int = 4,
     val cashierPinEnabled: Boolean = true,
     val cashierPinUpdatedAtMs: Long = 0L,
+    val qrisImageBase64: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

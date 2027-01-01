@@ -1201,6 +1201,24 @@ class PosViewModel(
         }
     }
 
+    fun updateQrisImage(qrisBase64: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.updateStoreQrisImage(currentUserId, qrisBase64)
+                .onSuccess {
+                    _statusMessage.value = if (qrisBase64.isBlank()) {
+                        "QRIS pembayaran toko dihapus."
+                    } else {
+                        "QRIS pembayaran toko tersimpan & siap digunakan saat checkout."
+                    }
+                }
+                .onFailure {
+                    _statusMessage.value = it.localizedMessage ?: "Gagal menyimpan gambar QRIS."
+                }
+            _isBusy.value = false
+        }
+    }
+
     // --- SUBSCRIPTION VOUCHER REDEMPTION ---
 
     fun redeemVoucher(code: String, onSuccess: () -> Unit = {}) {

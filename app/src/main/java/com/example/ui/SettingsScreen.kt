@@ -1,5 +1,8 @@
 package com.example.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -19,12 +23,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.CardMembership
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pin
 import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -42,9 +50,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -54,7 +64,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.PinConfig
+import com.example.data.QrisImageCodec
 import com.example.model.Formatters
+import kotlinx.coroutines.launch
 import com.example.model.OrderType
 import com.example.model.PaymentMethod
 import com.example.model.StoreSettings
@@ -92,12 +104,15 @@ fun SettingsScreen(
         taxEnabled: Boolean,
         taxPercent: Long
     ) -> Unit,
+    onSaveQrisImage: (String) -> Unit = {},
     onTogglePinEnabled: (Boolean) -> Unit = {},
     onChangePin: (currentPin: String, newPin: String, onDone: () -> Unit) -> Unit = { _, _, _ -> },
     onLockNow: () -> Unit = {},
     onOpenRenewalSheet: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var storeName by remember(settings.storeName) { mutableStateOf(settings.storeName) }
     var storeAddress by remember(settings.storeAddress) { mutableStateOf(settings.storeAddress) }
     var storePhone by remember(settings.storePhone) { mutableStateOf(settings.storePhone) }
@@ -106,6 +121,28 @@ fun SettingsScreen(
     var taxEnabled by remember(settings.taxEnabled) { mutableStateOf(settings.taxEnabled) }
     var taxPercentText by remember(settings.taxPercent) { mutableStateOf(settings.taxPercent.toString()) }
     var testReceiptPreview by remember { mutableStateOf<Pair<TransactionRecord, StoreSettings>?>(null) }
+    var isProcessingQris by remember { mutableStateOf(false) }
+    var qrisUploadError by remember { mutableStateOf<String?>(null) }
+    var showQrisZoomDialog by remember { mutableStateOf(false) }
+    val qrisBitmap = rememberDecodedQrisBitmap(settings.qrisImageBase64)
+    val qrisPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isProcessingQris = true
+                qrisUploadError = null
+                QrisImageCodec.encodeUriToBase64(context, uri)
+                    .onSuccess { encoded ->
+                        onSaveQrisImage(encoded)
+                    }
+                    .onFailure { err ->
+                        qrisUploadError = err.localizedMessage ?: "Gagal memproses gambar QRIS."
+                    }
+                isProcessingQris = false
+            }
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -349,6 +386,119 @@ fun SettingsScreen(
                         Text("Simpan Pengaturan")
                     }
                 }
+            }
+        }
+
+        // Cafe Owner QRIS Payment Upload Card
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = PureWhite),
+                border = BorderStroke(1.dp, BorderOutline)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = ForestGreen)
+                        Text(
+                            text = "QRIS Pembayaran Toko",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = ForestGreen
+                        )
+                    }
+                    Text(
+                        text = if (isLocalPinMode) {
+                            "Upload gambar QRIS kafe Anda agar langsung tampil saat pelanggan memilih bayar QRIS di kasir."
+                        } else {
+                            "Upload gambar QRIS kafe Anda agar otomatis tampil di seluruh perangkat kasir yang tersinkron."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateMuted
+                    )
+
+                    StoreQrisPreviewCard(
+                        qrisBitmap = qrisBitmap,
+                        storeName = storeName.ifBlank { settings.storeName },
+                        emptyMessage = "Belum ada QRIS toko. Upload foto/tangkapan layar QRIS kafe Anda dari galeri.",
+                        maxImageHeight = 200.dp,
+                        onZoomClick = if (qrisBitmap != null) {
+                            { showQrisZoomDialog = true }
+                        } else null,
+                        modifier = Modifier.testTag("settings_qris_preview_card")
+                    )
+
+                    qrisUploadError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = DangerRed
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                qrisPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            enabled = !isBusy && !isProcessingQris,
+                            colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("upload_store_qris_button")
+                        ) {
+                            if (isProcessingQris) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = PureWhite,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Memproses...")
+                            } else {
+                                Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (qrisBitmap == null) "Upload QRIS" else "Ganti QRIS")
+                            }
+                        }
+
+                        if (settings.qrisImageBase64.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    qrisUploadError = null
+                                    onSaveQrisImage("")
+                                },
+                                enabled = !isBusy && !isProcessingQris,
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = DangerRed),
+                                border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("delete_store_qris_button")
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Hapus QRIS toko", modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Hapus")
+                            }
+                        }
+                    }
+                }
+            }
+            if (showQrisZoomDialog && qrisBitmap != null) {
+                StoreQrisZoomDialog(
+                    qrisBitmap = qrisBitmap,
+                    storeName = storeName.ifBlank { settings.storeName },
+                    onDismiss = { showQrisZoomDialog = false }
+                )
             }
         }
 

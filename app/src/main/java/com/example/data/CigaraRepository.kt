@@ -1500,6 +1500,30 @@ class CigaraRepository(
         }
     }
 
+    override suspend fun updateStoreQrisImage(
+        userId: String,
+        qrisBase64: String
+    ): Result<Unit> {
+        val docRef = userRoot(userId).collection("settings").document("store")
+        return try {
+            requireStoreAccess(userId)
+            val clean = qrisBase64.trim()
+            require(clean.length <= 250_000) { "Ukuran gambar QRIS melebihi batas penyimpanan server." }
+            docRef.update(
+                mapOf(
+                    "qrisImageBase64" to clean,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun syncCashierPinConfig(
         userId: String,
         pinHash: String,
@@ -1990,6 +2014,9 @@ class CigaraRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                if (settings.qrisImageBase64.isNotBlank() && settings.qrisImageBase64.length <= 250_000) {
+                    settingsMap["qrisImageBase64"] = settings.qrisImageBase64
+                }
                 if (hasValidHash) {
                     settingsMap["cashierPinHash"] = cleanHash
                     settingsMap["cashierPinLength"] = pinLength.coerceIn(PinPreferencesManager.MIN_PIN_LENGTH, PinPreferencesManager.MAX_PIN_LENGTH)

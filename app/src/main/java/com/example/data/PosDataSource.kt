@@ -91,6 +91,8 @@ interface PosDataSource {
         taxPercent: Long
     ): Result<Unit>
 
+    suspend fun updateStoreQrisImage(userId: String, qrisBase64: String): Result<Unit>
+
     suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long>
 }
 

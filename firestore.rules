@@ -87,7 +87,8 @@ service cloud.firestore {
              (!('cashierPinHash' in data) || (data.cashierPinHash is string && data.cashierPinHash.size() == 64 && data.cashierPinHash.matches('^[a-f0-9]+$'))) &&
              (!('cashierPinLength' in data) || (data.cashierPinLength is int && data.cashierPinLength >= 4 && data.cashierPinLength <= 6)) &&
              (!('cashierPinEnabled' in data) || data.cashierPinEnabled is bool) &&
-             (!('cashierPinUpdatedAtMs' in data) || (data.cashierPinUpdatedAtMs is int && data.cashierPinUpdatedAtMs >= 0));
+             (!('cashierPinUpdatedAtMs' in data) || (data.cashierPinUpdatedAtMs is int && data.cashierPinUpdatedAtMs >= 0)) &&
+             (!('qrisImageBase64' in data) || (data.qrisImageBase64 is string && data.qrisImageBase64.size() <= 250000));
     }
 
     function isValidMenuItem(data, userId) {
@@ -234,7 +235,7 @@ service cloud.firestore {
                        isValidId(settingId) &&
                        isValidStoreSettings(incoming(), userId) &&
                        incoming().keys().hasAll(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'cashierPinHash', 'cashierPinLength', 'cashierPinEnabled', 'cashierPinUpdatedAtMs', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'cashierPinHash', 'cashierPinLength', 'cashierPinEnabled', 'cashierPinUpdatedAtMs', 'qrisImageBase64', 'createdAt', 'updatedAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
       allow update: if isStoreReader(userId) &&
@@ -243,7 +244,7 @@ service cloud.firestore {
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'cashierPinHash', 'cashierPinLength', 'cashierPinEnabled', 'cashierPinUpdatedAtMs', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'cashierPinHash', 'cashierPinLength', 'cashierPinEnabled', 'cashierPinUpdatedAtMs', 'qrisImageBase64', 'updatedAt']);
       allow delete: if false;
     }
 

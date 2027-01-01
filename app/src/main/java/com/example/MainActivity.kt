@@ -982,6 +982,7 @@ private fun CigaraAuthenticatedShell(
                                     isSharedMainStore = isSharedMainStore,
                                     pinConfig = cashierPinConfig,
                                     onSaveSettings = viewModel::updateSettings,
+                                    onSaveQrisImage = viewModel::updateQrisImage,
                                     onTogglePinEnabled = { enabled ->
                                         scope.launch {
                                             val updatedAtMs = pinManager.setPinEnabled(pinScopeId, enabled)

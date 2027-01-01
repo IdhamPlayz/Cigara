@@ -397,6 +397,7 @@ fun PosScreen(
     if (showPaymentDialog) {
         CheckoutPaymentDialog(
             totalAmount = cartTotals.totalAmount,
+            settings = settings,
             isBusy = isBusy,
             onDismiss = { showPaymentDialog = false },
             onConfirmPay = { method, cash ->
@@ -1123,12 +1124,15 @@ private fun SummaryRow(label: String, value: String, valueColor: Color = SlateDa
 @Composable
 private fun CheckoutPaymentDialog(
     totalAmount: Long,
+    settings: StoreSettings,
     isBusy: Boolean,
     onDismiss: () -> Unit,
     onConfirmPay: (PaymentMethod, Long) -> Unit
 ) {
     var selectedMethod by remember { mutableStateOf(PaymentMethod.TUNAI) }
     var cashInput by remember(totalAmount) { mutableStateOf(totalAmount.toString()) }
+    var showQrisZoom by remember { mutableStateOf(false) }
+    val qrisBitmap = rememberDecodedQrisBitmap(settings.qrisImageBase64)
     val cashValue = cashInput.filter { it.isDigit() }.toLongOrNull() ?: 0L
     val changeValue = (cashValue - totalAmount).coerceAtLeast(0L)
     val isCashSufficient = selectedMethod != PaymentMethod.TUNAI || cashValue >= totalAmount
@@ -1239,24 +1243,25 @@ private fun CheckoutPaymentDialog(
                         }
                     }
                 } else if (selectedMethod == PaymentMethod.QRIS) {
-                    Surface(
-                        color = SoftSurface,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.QrCode2, contentDescription = null, tint = ForestGreen, modifier = Modifier.size(32.dp))
-                            Text(
-                                text = "Tunjukkan QRIS toko kepada pelanggan lalu tekan Konfirmasi Lunas setelah notifikasi masuk.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SlateDark
-                            )
-                        }
-                    }
+                    StoreQrisPreviewCard(
+                        qrisBitmap = qrisBitmap,
+                        storeName = settings.storeName,
+                        emptyMessage = "QRIS toko belum diupload. Tambahkan di menu Pengaturan > QRIS Pembayaran Toko.",
+                        maxImageHeight = 200.dp,
+                        onZoomClick = if (qrisBitmap != null) {
+                            { showQrisZoom = true }
+                        } else null,
+                        modifier = Modifier.testTag("checkout_qris_preview_card")
+                    )
+                    Text(
+                        text = if (qrisBitmap != null) {
+                            "Minta pelanggan scan QRIS di atas, lalu tekan Konfirmasi & Cetak setelah pembayaran masuk."
+                        } else {
+                            "Tunjukkan QRIS toko kepada pelanggan lalu tekan Konfirmasi & Cetak setelah notifikasi masuk."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateDark
+                    )
                 } else {
                     Surface(
                         color = SoftSurface,
@@ -1298,4 +1303,13 @@ private fun CheckoutPaymentDialog(
             }
         }
     )
+
+    if (showQrisZoom && qrisBitmap != null) {
+        StoreQrisZoomDialog(
+            qrisBitmap = qrisBitmap,
+            storeName = settings.storeName,
+            totalAmount = totalAmount,
+            onDismiss = { showQrisZoom = false }
+        )
+    }
 }

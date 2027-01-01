@@ -678,6 +678,25 @@ class LocalPosRepository(context: Context) : PosDataSource {
         }
     }
 
+    override suspend fun updateStoreQrisImage(
+        userId: String,
+        qrisBase64: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = qrisBase64.trim()
+            require(clean.length <= 250_000) { "Ukuran gambar QRIS melebihi batas penyimpanan." }
+            mutex.withLock {
+                ensureLoadedLocked()
+                settingsFlow.value = settingsFlow.value.copy(
+                    userId = LOCAL_CASHIER_ID,
+                    qrisImageBase64 = clean,
+                    updatedAt = Timestamp.now()
+                )
+                persistLocked()
+            }
+        }
+    }
+
     override suspend fun redeemVoucherCode(userId: String, rawCode: String): Result<Long> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -928,6 +947,7 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 put("receiptFooter", s.receiptFooter)
                 put("taxEnabled", s.taxEnabled)
                 put("taxPercent", s.taxPercent)
+                put("qrisImageBase64", s.qrisImageBase64)
                 put("createdAtMs", s.createdAt?.toDate()?.time ?: System.currentTimeMillis())
                 put("updatedAtMs", s.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
             })
@@ -1094,6 +1114,7 @@ class LocalPosRepository(context: Context) : PosDataSource {
                 receiptFooter = sObj.optString("receiptFooter", ""),
                 taxEnabled = sObj.optBoolean("taxEnabled", true),
                 taxPercent = sObj.optLong("taxPercent", 10L),
+                qrisImageBase64 = sObj.optString("qrisImageBase64", ""),
                 createdAt = Timestamp(Date(sObj.optLong("createdAtMs", System.currentTimeMillis()))),
                 updatedAt = Timestamp(Date(sObj.optLong("updatedAtMs", System.currentTimeMillis())))
             )

@@ -97,6 +97,9 @@ fun SplitBillDialog(
     }
     var itemPayMethod by remember { mutableStateOf(PaymentMethod.TUNAI) }
     var itemCashInput by remember { mutableStateOf("") }
+    var qrisZoomAmount by remember { mutableStateOf<Long?>(null) }
+    var showQrisZoom by remember { mutableStateOf(false) }
+    val qrisBitmap = rememberDecodedQrisBitmap(settings.qrisImageBase64)
 
     val selectedSubtotal = cartItems.sumOf { item ->
         val q = (selectedQtyMap[item.menu.id] ?: 0).coerceIn(0, item.quantity)
@@ -496,6 +499,19 @@ fun SplitBillDialog(
                                         )
                                     }
                                 }
+                            } else if (itemPayMethod == PaymentMethod.QRIS) {
+                                StoreQrisPreviewCard(
+                                    qrisBitmap = qrisBitmap,
+                                    storeName = settings.storeName,
+                                    emptyMessage = "QRIS toko belum diupload. Tambahkan di menu Pengaturan > QRIS Pembayaran Toko.",
+                                    maxImageHeight = 160.dp,
+                                    onZoomClick = if (qrisBitmap != null) {
+                                        {
+                                            qrisZoomAmount = splitItemTotal
+                                            showQrisZoom = true
+                                        }
+                                    } else null
+                                )
                             }
                         }
                     } else {
@@ -616,6 +632,21 @@ fun SplitBillDialog(
                                         }
                                     }
 
+                                    if (share.paymentMethod == PaymentMethod.QRIS) {
+                                        StoreQrisPreviewCard(
+                                            qrisBitmap = qrisBitmap,
+                                            storeName = settings.storeName,
+                                            emptyMessage = "QRIS toko belum diupload (atur di Pengaturan).",
+                                            maxImageHeight = 130.dp,
+                                            onZoomClick = if (qrisBitmap != null) {
+                                                {
+                                                    qrisZoomAmount = share.totalAmount
+                                                    showQrisZoom = true
+                                                }
+                                            } else null
+                                        )
+                                    }
+
                                     if (isCash) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -729,6 +760,15 @@ fun SplitBillDialog(
                 }
             }
         }
+    }
+
+    if (showQrisZoom && qrisBitmap != null) {
+        StoreQrisZoomDialog(
+            qrisBitmap = qrisBitmap,
+            storeName = settings.storeName,
+            totalAmount = qrisZoomAmount,
+            onDismiss = { showQrisZoom = false }
+        )
     }
 }
 
