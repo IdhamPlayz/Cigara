@@ -32,6 +32,7 @@ class PinPreferencesManager(context: Context) {
         const val MIN_PIN_LENGTH = 4
         const val MAX_PIN_LENGTH = 6
         const val CASHIER_PIN_SCOPE = "local_cashier"
+        const val MAIN_CLOUD_PIN_SCOPE = LocalPosRepository.LOCAL_CASHIER_ID
 
         fun computePinHash(scopeId: String, pin: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -47,16 +48,61 @@ class PinPreferencesManager(context: Context) {
     private fun customizedKey(uid: String) = booleanPreferencesKey("pin_customized_$uid")
     private fun updatedAtKey(uid: String) = longPreferencesKey("pin_updated_at_$uid")
 
-    fun observeCashierPinConfig(): Flow<PinConfig> = observePinConfig(CASHIER_PIN_SCOPE)
+    private fun resolveMainCashierScope(prefs: Preferences): String {
+        val cloudUpdatedAt = prefs[updatedAtKey(MAIN_CLOUD_PIN_SCOPE)] ?: 0L
+        val hasCloudHash = prefs[hashKey(MAIN_CLOUD_PIN_SCOPE)] != null
+        return if (cloudUpdatedAt > 0L || hasCloudHash) MAIN_CLOUD_PIN_SCOPE else CASHIER_PIN_SCOPE
+    }
 
-    suspend fun verifyCashierPin(candidatePin: String): Boolean = verifyPin(CASHIER_PIN_SCOPE, candidatePin)
+    fun observeMainCashierPinScope(): Flow<String> = appContext.pinDataStore.data.map { prefs ->
+        resolveMainCashierScope(prefs)
+    }
 
-    suspend fun changeCashierPin(currentPin: String, newPin: String): Result<Unit> =
-        changePin(CASHIER_PIN_SCOPE, currentPin, newPin).map { }
+    fun observeCashierPinConfig(): Flow<PinConfig> = appContext.pinDataStore.data.map { prefs ->
+        val scope = resolveMainCashierScope(prefs)
+        val enabled = prefs[enabledKey(scope)] ?: true
+        val length = (prefs[lengthKey(scope)] ?: DEFAULT_PIN.length).coerceIn(MIN_PIN_LENGTH, MAX_PIN_LENGTH)
+        val customized = prefs[customizedKey(scope)] ?: false
+        val updatedAtMs = prefs[updatedAtKey(scope)] ?: 0L
+        PinConfig(
+            isLoaded = true,
+            isEnabled = enabled,
+            pinLength = length,
+            isDefaultPin = !customized,
+            updatedAtMs = updatedAtMs
+        )
+    }
 
-    suspend fun setCashierPinEnabled(enabled: Boolean) = setPinEnabled(CASHIER_PIN_SCOPE, enabled)
+    suspend fun verifyCashierPin(candidatePin: String): Boolean {
+        val prefs = appContext.pinDataStore.data.first()
+        val scope = resolveMainCashierScope(prefs)
+        return verifyPin(scope, candidatePin)
+    }
 
-    suspend fun resetCashierPinToDefault() = resetPinToDefault(CASHIER_PIN_SCOPE)
+    suspend fun changeCashierPin(currentPin: String, newPin: String): Result<Unit> {
+        val prefs = appContext.pinDataStore.data.first()
+        val scope = resolveMainCashierScope(prefs)
+        return changePin(scope, currentPin, newPin).map { }
+    }
+
+    suspend fun setCashierPinEnabled(enabled: Boolean): Long {
+        val prefs = appContext.pinDataStore.data.first()
+        val scope = resolveMainCashierScope(prefs)
+        return setPinEnabled(scope, enabled)
+    }
+
+    suspend fun resetCashierPinToDefault() {
+        val nowMs = System.currentTimeMillis()
+        appContext.pinDataStore.edit { prefs ->
+            listOf(CASHIER_PIN_SCOPE, MAIN_CLOUD_PIN_SCOPE).forEach { scope ->
+                prefs.remove(hashKey(scope))
+                prefs.remove(lengthKey(scope))
+                prefs.remove(customizedKey(scope))
+                prefs[enabledKey(scope)] = true
+                prefs[updatedAtKey(scope)] = nowMs
+            }
+        }
+    }
 
     suspend fun adminSetCashierPin(newPin: String): Result<Unit> {
         val cleanNew = newPin.trim()
@@ -65,12 +111,14 @@ class PinPreferencesManager(context: Context) {
         }
         val nowMs = System.currentTimeMillis()
         appContext.pinDataStore.edit { prefs ->
-            prefs[lastUserIdKey] = CASHIER_PIN_SCOPE
-            prefs[hashKey(CASHIER_PIN_SCOPE)] = computePinHash(CASHIER_PIN_SCOPE, cleanNew)
-            prefs[lengthKey(CASHIER_PIN_SCOPE)] = cleanNew.length
-            prefs[customizedKey(CASHIER_PIN_SCOPE)] = true
-            prefs[enabledKey(CASHIER_PIN_SCOPE)] = true
-            prefs[updatedAtKey(CASHIER_PIN_SCOPE)] = nowMs
+            prefs[lastUserIdKey] = MAIN_CLOUD_PIN_SCOPE
+            listOf(CASHIER_PIN_SCOPE, MAIN_CLOUD_PIN_SCOPE).forEach { scope ->
+                prefs[hashKey(scope)] = computePinHash(scope, cleanNew)
+                prefs[lengthKey(scope)] = cleanNew.length
+                prefs[customizedKey(scope)] = cleanNew != DEFAULT_PIN
+                prefs[enabledKey(scope)] = true
+                prefs[updatedAtKey(scope)] = nowMs
+            }
         }
         return Result.success(Unit)
     }
@@ -165,13 +213,20 @@ class PinPreferencesManager(context: Context) {
             return Result.failure(IllegalArgumentException("PIN saat ini salah."))
         }
         val nowMs = System.currentTimeMillis()
+        val scopesToUpdate = if (userId == CASHIER_PIN_SCOPE || userId == MAIN_CLOUD_PIN_SCOPE) {
+            listOf(CASHIER_PIN_SCOPE, MAIN_CLOUD_PIN_SCOPE)
+        } else {
+            listOf(userId)
+        }
         appContext.pinDataStore.edit { prefs ->
             prefs[lastUserIdKey] = userId
-            prefs[hashKey(userId)] = computePinHash(userId, cleanNew)
-            prefs[lengthKey(userId)] = cleanNew.length
-            prefs[customizedKey(userId)] = cleanNew != DEFAULT_PIN
-            prefs[enabledKey(userId)] = true
-            prefs[updatedAtKey(userId)] = nowMs
+            scopesToUpdate.forEach { scope ->
+                prefs[hashKey(scope)] = computePinHash(scope, cleanNew)
+                prefs[lengthKey(scope)] = cleanNew.length
+                prefs[customizedKey(scope)] = cleanNew != DEFAULT_PIN
+                prefs[enabledKey(scope)] = true
+                prefs[updatedAtKey(scope)] = nowMs
+            }
         }
         return Result.success(nowMs)
     }

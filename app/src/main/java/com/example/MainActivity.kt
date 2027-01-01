@@ -372,10 +372,12 @@ private fun CigaraAuthenticatedShell(
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_POS
 
     val pinManager = remember(context) { PinPreferencesManager(context) }
-    val pinScopeId = remember(currentUserId, isLocalPinMode) {
-        if (isLocalPinMode) PinPreferencesManager.CASHIER_PIN_SCOPE else currentUserId
+    val resolvedMainPinScope by pinManager.observeMainCashierPinScope()
+        .collectAsStateWithLifecycle(initialValue = PinPreferencesManager.CASHIER_PIN_SCOPE)
+    val pinScopeId = remember(currentUserId, isLocalPinMode, resolvedMainPinScope) {
+        if (isLocalPinMode) resolvedMainPinScope else currentUserId
     }
-    val openBillManager = remember(context, pinScopeId) { OpenBillManager(context, pinScopeId) }
+    val openBillManager = remember(context, currentUserId) { OpenBillManager(context, currentUserId) }
     val openBills by openBillManager.billsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val cashierPinConfig by pinManager.observePinConfig(pinScopeId)
         .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = false))
@@ -596,7 +598,9 @@ private fun CigaraAuthenticatedShell(
             onUnlocked = { isSessionPinUnlocked = true },
             onResetAndSignOut = {
                 scope.launch {
-                    pinManager.clearPinCache(pinScopeId)
+                    if (!isSharedMainStore) {
+                        pinManager.clearPinCache(pinScopeId)
+                    }
                     signOutCigara(credentialManager, scope)
                 }
             }

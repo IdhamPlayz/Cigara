@@ -115,11 +115,16 @@ class CigaraRepository(
         return try {
             requireUserId()
             val memberKey = hashEmailKey(cleanEmail)
-            val snap = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
+            val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
                 .collection("members")
                 .document(memberKey)
-                .get(Source.DEFAULT)
-                .await()
+            val snap = try {
+                docRef.get(Source.SERVER).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                docRef.get(Source.CACHE).await()
+            }
             snap.exists() && snap.getString("email")?.lowercase(Locale.US) == cleanEmail
         } catch (e: CancellationException) {
             throw e
@@ -1569,7 +1574,10 @@ class CigaraRepository(
             require(cleanPin.length in PinPreferencesManager.MIN_PIN_LENGTH..PinPreferencesManager.MAX_PIN_LENGTH && cleanPin.all { it.isDigit() }) {
                 "PIN baru harus terdiri dari 4 hingga 6 angka."
             }
-            val nowMs = System.currentTimeMillis()
+            val existingUpdatedAtMs = runCatching {
+                docRef.get(Source.SERVER).await().getLong("cashierPinUpdatedAtMs") ?: 0L
+            }.getOrDefault(0L)
+            val nowMs = maxOf(System.currentTimeMillis(), existingUpdatedAtMs + 1L)
             val hashed = PinPreferencesManager.computePinHash(targetUserId, cleanPin)
             docRef.update(
                 mapOf(
