@@ -7,6 +7,7 @@ import com.example.model.CartItem
 import com.example.model.CheckoutOutcome
 import com.example.model.DatabaseBackupResult
 import com.example.model.ExpenseRecord
+import com.example.model.MainCashierMember
 import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.OrderType
@@ -44,6 +45,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -59,6 +61,13 @@ class CigaraRepository(
 
         fun isAdminEmail(email: String?): Boolean =
             email?.trim()?.equals(ADMIN_EMAIL, ignoreCase = true) == true
+
+        fun hashEmailKey(email: String): String {
+            val clean = email.trim().lowercase(Locale.US)
+            val digest = MessageDigest.getInstance("SHA-256")
+            return digest.digest(clean.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+        }
 
         fun isOfflineException(error: Throwable): Boolean {
             if (error is TimeoutCancellationException) return true
@@ -87,10 +96,65 @@ class CigaraRepository(
             ?: throw IllegalStateException("Pengguna harus masuk dengan Google terlebih dahulu.")
     }
 
+    private fun requireStoreAccess(targetStoreId: String): String {
+        val uid = requireUserId()
+        val isSharedMain = targetStoreId == LocalPosRepository.LOCAL_CASHIER_ID
+        check(uid == targetStoreId || isSharedMain) { "Sesi pengguna tidak cocok." }
+        return targetStoreId
+    }
+
     private fun requireAdmin() {
         check(isAdminEmail(auth.currentUser?.email)) {
             "Akses ditolak: hanya akun Admin ($ADMIN_EMAIL) yang diizinkan."
         }
+    }
+
+    suspend fun isAuthorizedMainCashier(email: String?): Boolean {
+        val cleanEmail = email?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cleanEmail.isBlank() || isAdminEmail(cleanEmail)) return false
+        return try {
+            requireUserId()
+            val memberKey = hashEmailKey(cleanEmail)
+            val snap = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
+                .collection("members")
+                .document(memberKey)
+                .get(Source.DEFAULT)
+                .await()
+            snap.exists() && snap.getString("email")?.lowercase(Locale.US) == cleanEmail
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("CigaraRepository", "Main cashier membership check failed (defaulting to branch store)", e)
+            false
+        }
+    }
+
+    fun observeMainStoreExists(): Flow<Boolean> = flow {
+        val uid = requireUserId()
+        requireAdmin()
+        val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
+        emitAll(
+            docRef.snapshots()
+                .map { snap -> snap.exists() }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w("CigaraRepository", "Failed observing main store existence for $uid", error)
+                    emit(false)
+                }
+        )
+    }
+
+    fun observeMainCashierMembers(): Flow<List<MainCashierMember>> = flow {
+        val uid = requireUserId()
+        requireAdmin()
+        val colRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID).collection("members")
+        emitAll(
+            colRef.orderBy("createdAt", Query.Direction.DESCENDING).snapshots()
+                .map { snap ->
+                    snap.toObjects(MainCashierMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error -> handleStreamError(error, OperationType.LIST, colRef.path, uid) }
+        )
     }
 
     private fun userRoot(uid: String) = db.collection("users").document(uid)
@@ -243,8 +307,8 @@ class CigaraRepository(
         val subRef = userRoot(userId).collection("subscription").document("current")
         val settingsRef = userRoot(userId).collection("settings").document("store")
         return@withLock try {
-            val uid = requireUserId()
-            check(uid == userId) { "Sesi pengguna tidak cocok." }
+            val uid = requireStoreAccess(userId)
+            val isSharedMain = uid == LocalPosRepository.LOCAL_CASHIER_ID
 
             if (!isOnline) {
                 return@withLock readCachedServerClockFallback(subRef, settingsRef)
@@ -280,26 +344,28 @@ class CigaraRepository(
                     val ownerEmail = auth.currentUser?.email.orEmpty().trim().take(120)
 
                     // Upsert /users/{uid} directory profile so Admin can list and manage stores remotely
-                    val tenantRef = userRoot(uid)
-                    val tenantSnap = tenantRef.get(Source.SERVER).await()
-                    if (!tenantSnap.exists()) {
-                        tenantRef.set(
-                            mapOf(
-                                "userId" to uid,
-                                "ownerEmail" to ownerEmail,
-                                "storeName" to resolvedStoreName,
-                                "createdAt" to FieldValue.serverTimestamp(),
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                    } else {
-                        tenantRef.update(
-                            mapOf(
-                                "ownerEmail" to ownerEmail,
-                                "storeName" to resolvedStoreName,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
+                    if (!isSharedMain) {
+                        val tenantRef = userRoot(uid)
+                        val tenantSnap = tenantRef.get(Source.SERVER).await()
+                        if (!tenantSnap.exists()) {
+                            tenantRef.set(
+                                mapOf(
+                                    "userId" to uid,
+                                    "ownerEmail" to ownerEmail,
+                                    "storeName" to resolvedStoreName,
+                                    "createdAt" to FieldValue.serverTimestamp(),
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        } else {
+                            tenantRef.update(
+                                mapOf(
+                                    "ownerEmail" to ownerEmail,
+                                    "storeName" to resolvedStoreName,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        }
                     }
 
                     val serverNowMs = freshSettings.getTimestamp("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
@@ -384,8 +450,7 @@ class CigaraRepository(
         val subRef = userRoot(userId).collection("subscription").document("current")
         val settingsRef = userRoot(userId).collection("settings").document("store")
         return@withLock try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             if (!isOnline) {
                 return@withLock readCachedServerClockFallback(subRef, settingsRef)
             }
@@ -675,8 +740,7 @@ class CigaraRepository(
         val subRef = userRoot(userId).collection("subscription").document("current")
         val txDocRef = txCol.document()
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             require(cartItems.isNotEmpty()) { "Keranjang masih kosong." }
             require(cartItems.size <= 50) { "Maksimal 50 jenis item per struk." }
 
@@ -1006,8 +1070,7 @@ class CigaraRepository(
         val subRef = userRoot(userId).collection("subscription").document("current")
         val txRefs = shares.map { txCol.document() }
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             require(cartItems.isNotEmpty()) { "Keranjang masih kosong." }
             require(cartItems.size <= 50) { "Maksimal 50 jenis item per struk." }
             require(shares.size in 2..10) { "Jumlah split bill harus antara 2 sampai 10 bagian." }
@@ -1240,8 +1303,7 @@ class CigaraRepository(
         val col = userRoot(userId).collection("menus")
         val docRef = if (existingId.isNullOrBlank()) col.document() else col.document(existingId)
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             val cleanName = name.trim().take(100)
             require(cleanName.isNotEmpty()) { "Nama menu tidak boleh kosong." }
             require(costPrice >= 0L && sellingPrice >= 0L && stock >= 0L) { "Harga dan stok tidak boleh negatif." }
@@ -1287,8 +1349,7 @@ class CigaraRepository(
     override suspend fun deleteMenuItem(userId: String, menuId: String): Result<Unit> {
         val docRef = userRoot(userId).collection("menus").document(menuId)
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireStoreAccess(userId)
             docRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1306,8 +1367,7 @@ class CigaraRepository(
         }
         val docRef = userRoot(userId).collection("transactions").document(cleanId)
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireStoreAccess(userId)
             docRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1327,8 +1387,7 @@ class CigaraRepository(
 
         val collectionRef = userRoot(userId).collection("transactions")
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireStoreAccess(userId)
             cleanIds.chunked(450).forEach { chunk ->
                 val batch = db.batch()
                 chunk.forEach { txId ->
@@ -1354,8 +1413,7 @@ class CigaraRepository(
     ): Result<Unit> {
         val docRef = userRoot(userId).collection("expenses").document()
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             val cleanTitle = title.trim().take(120)
             require(cleanTitle.isNotEmpty()) { "Judul pengeluaran wajib diisi." }
             require(amount >= 0L) { "Nominal pengeluaran tidak valid." }
@@ -1382,8 +1440,7 @@ class CigaraRepository(
     override suspend fun deleteExpense(userId: String, expenseId: String): Result<Unit> {
         val docRef = userRoot(userId).collection("expenses").document(expenseId)
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            requireStoreAccess(userId)
             docRef.delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1406,8 +1463,7 @@ class CigaraRepository(
     ): Result<Unit> {
         val docRef = userRoot(userId).collection("settings").document("store")
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             val cleanStoreName = storeName.trim().take(100)
             require(cleanStoreName.isNotEmpty()) { "Nama toko wajib diisi." }
             docRef.update(
@@ -1422,10 +1478,81 @@ class CigaraRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            userRoot(uid).update(
+            val profileUpdates = if (uid == LocalPosRepository.LOCAL_CASHIER_ID) {
+                mapOf(
+                    "storeName" to cleanStoreName,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            } else {
                 mapOf(
                     "storeName" to cleanStoreName,
                     "ownerEmail" to auth.currentUser?.email.orEmpty().trim().take(120),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            }
+            userRoot(uid).update(profileUpdates).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun syncCashierPinConfig(
+        userId: String,
+        pinHash: String,
+        pinLength: Int,
+        pinEnabled: Boolean,
+        updatedAtMs: Long
+    ): Result<Unit> {
+        val docRef = userRoot(userId).collection("settings").document("store")
+        return try {
+            requireStoreAccess(userId)
+            val cleanHash = pinHash.trim().lowercase(Locale.US)
+            require(cleanHash.length == 64 && cleanHash.all { it in '0'..'9' || it in 'a'..'f' }) {
+                "Format hash PIN tidak valid."
+            }
+            docRef.update(
+                mapOf(
+                    "cashierPinHash" to cleanHash,
+                    "cashierPinLength" to pinLength.coerceIn(PinPreferencesManager.MIN_PIN_LENGTH, PinPreferencesManager.MAX_PIN_LENGTH),
+                    "cashierPinEnabled" to pinEnabled,
+                    "cashierPinUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminResetStoreCashierPin(
+        targetUserId: String,
+        newPin: String
+    ): Result<Unit> {
+        val docRef = userRoot(targetUserId).collection("settings").document("store")
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien belum dipilih." }
+            val cleanPin = newPin.trim()
+            require(cleanPin.length in PinPreferencesManager.MIN_PIN_LENGTH..PinPreferencesManager.MAX_PIN_LENGTH && cleanPin.all { it.isDigit() }) {
+                "PIN baru harus terdiri dari 4 hingga 6 angka."
+            }
+            val nowMs = System.currentTimeMillis()
+            val hashed = PinPreferencesManager.computePinHash(targetUserId, cleanPin)
+            docRef.update(
+                mapOf(
+                    "cashierPinHash" to hashed,
+                    "cashierPinLength" to cleanPin.length,
+                    "cashierPinEnabled" to true,
+                    "cashierPinUpdatedAtMs" to nowMs,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -1447,8 +1574,7 @@ class CigaraRepository(
         val subRef = userRoot(userId).collection("subscription").document("current")
         val payRef = userRoot(userId).collection("subscription_payments").document()
         return try {
-            val uid = requireUserId()
-            check(uid == userId)
+            val uid = requireStoreAccess(userId)
             require(code.length in 4..40 && code.matches(Regex("^[a-zA-Z0-9_\\-]+$"))) {
                 "Format kode voucher tidak valid."
             }
@@ -1810,6 +1936,273 @@ class CigaraRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, tenantRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminEnsureMainStoreCloudSeeded(
+        settings: StoreSettings,
+        subscription: SubscriptionStatus,
+        localMenus: List<MenuItem>,
+        localTransactions: List<TransactionRecord>,
+        localExpenses: List<ExpenseRecord>,
+        pinHash: String,
+        pinLength: Int,
+        pinEnabled: Boolean,
+        pinUpdatedAtMs: Long
+    ): Result<Unit> {
+        val targetId = LocalPosRepository.LOCAL_CASHIER_ID
+        val tenantRef = userRoot(targetId)
+        val settingsRef = tenantRef.collection("settings").document("store")
+        val subRef = tenantRef.collection("subscription").document("current")
+        return try {
+            requireUserId()
+            requireAdmin()
+
+            val cleanStoreName = settings.storeName.trim().ifBlank { "CIGARA - COFFEE AND EATERY" }.take(100)
+            val tenantSnap = tenantRef.get(Source.SERVER).await()
+            if (!tenantSnap.exists()) {
+                tenantRef.set(
+                    mapOf(
+                        "userId" to targetId,
+                        "ownerEmail" to "Kasir Utama (Cloud Multi-Device)",
+                        "storeName" to cleanStoreName,
+                        "authorizedEmails" to emptyList<String>(),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            val settingsSnap = settingsRef.get(Source.SERVER).await()
+            val cleanHash = pinHash.trim().lowercase(Locale.US)
+            val hasValidHash = cleanHash.length == 64 && cleanHash.all { it in '0'..'9' || it in 'a'..'f' }
+            if (!settingsSnap.exists()) {
+                val settingsMap = mutableMapOf<String, Any>(
+                    "userId" to targetId,
+                    "storeName" to cleanStoreName,
+                    "storeAddress" to settings.storeAddress.trim().take(200),
+                    "storePhone" to settings.storePhone.trim().take(40),
+                    "cashierName" to settings.cashierName.trim().ifBlank { "Kasir Utama" }.take(60),
+                    "receiptFooter" to settings.receiptFooter.trim().take(250),
+                    "taxEnabled" to settings.taxEnabled,
+                    "taxPercent" to settings.taxPercent.coerceIn(0L, 50L),
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (hasValidHash) {
+                    settingsMap["cashierPinHash"] = cleanHash
+                    settingsMap["cashierPinLength"] = pinLength.coerceIn(PinPreferencesManager.MIN_PIN_LENGTH, PinPreferencesManager.MAX_PIN_LENGTH)
+                    settingsMap["cashierPinEnabled"] = pinEnabled
+                    settingsMap["cashierPinUpdatedAtMs"] = maxOf(pinUpdatedAtMs, System.currentTimeMillis())
+                }
+                settingsRef.set(settingsMap).await()
+            }
+
+            val subSnap = subRef.get(Source.SERVER).await()
+            if (!subSnap.exists()) {
+                val cleanWa = subscription.adminWhatsapp.filter { it.isDigit() }.let { digits ->
+                    when {
+                        digits.length < 5 -> "6281282845709"
+                        digits.startsWith("0") -> "62" + digits.drop(1)
+                        else -> digits
+                    }
+                }.take(30)
+                val expTs = subscription.expiredAt ?: Timestamp(Date(System.currentTimeMillis() + 7L * 86_400_000L))
+                subRef.set(
+                    mapOf(
+                        "userId" to targetId,
+                        "planName" to subscription.planName.trim().ifBlank { "Trial 7 Hari" }.take(80),
+                        "locked" to subscription.locked,
+                        "expiredAt" to expTs,
+                        "lastServerSyncAt" to FieldValue.serverTimestamp(),
+                        "priceMonthly" to subscription.priceMonthly.coerceIn(0L, 100_000_000L),
+                        "priceQuarterly" to subscription.priceQuarterly.coerceIn(0L, 300_000_000L),
+                        "adminWhatsapp" to cleanWa,
+                        "adminBankInfo" to subscription.adminBankInfo.trim().ifBlank { "SeaBank : 901829066443" }.take(200),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            val existingMenus = tenantRef.collection("menus").limit(1).get(Source.SERVER).await()
+            if (existingMenus.isEmpty && localMenus.isNotEmpty()) {
+                localMenus.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { menu ->
+                        val docId = menu.id.takeIf { it.isNotBlank() && it.matches(Regex("^[a-zA-Z0-9_\\-]+$")) }
+                            ?: tenantRef.collection("menus").document().id
+                        batch.set(
+                            tenantRef.collection("menus").document(docId),
+                            mapOf(
+                                "userId" to targetId,
+                                "name" to menu.name.trim().ifBlank { "Menu" }.take(100),
+                                "category" to if (menu.category in listOf("Kopi", "Non-Kopi", "Makanan Berat", "Camilan")) menu.category else "Kopi",
+                                "costPrice" to menu.costPrice.coerceIn(0L, 100_000_000L),
+                                "sellingPrice" to menu.sellingPrice.coerceIn(0L, 100_000_000L),
+                                "stock" to menu.stock.coerceIn(0L, 1_000_000L),
+                                "imageUri" to menu.imageUri.take(1000),
+                                "available" to menu.available,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                    batch.commit().await()
+                }
+            }
+
+            val existingExpenses = tenantRef.collection("expenses").limit(1).get(Source.SERVER).await()
+            if (existingExpenses.isEmpty && localExpenses.isNotEmpty()) {
+                localExpenses.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { exp ->
+                        val docId = exp.id.takeIf { it.isNotBlank() && it.matches(Regex("^[a-zA-Z0-9_\\-]+$")) }
+                            ?: tenantRef.collection("expenses").document().id
+                        batch.set(
+                            tenantRef.collection("expenses").document(docId),
+                            mapOf(
+                                "userId" to targetId,
+                                "title" to exp.title.trim().ifBlank { "Pengeluaran" }.take(120),
+                                "category" to exp.category.trim().ifBlank { "Operasional" }.take(50),
+                                "amount" to exp.amount.coerceIn(0L, 1_000_000_000L),
+                                "notes" to exp.notes.trim().take(300),
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                    batch.commit().await()
+                }
+            }
+
+            val existingTxs = tenantRef.collection("transactions").limit(1).get(Source.SERVER).await()
+            if (existingTxs.isEmpty && localTransactions.isNotEmpty()) {
+                localTransactions.take(200).chunked(200).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { tx ->
+                        val docId = tx.id.takeIf { it.isNotBlank() && it.matches(Regex("^[a-zA-Z0-9_\\-]+$")) }
+                            ?: tenantRef.collection("transactions").document().id
+                        val itemsList = tx.items.take(50).map { line ->
+                            mapOf(
+                                "menuId" to line.menuId,
+                                "name" to line.name,
+                                "quantity" to line.quantity,
+                                "unitPrice" to line.unitPrice,
+                                "unitCost" to line.unitCost,
+                                "note" to line.note.take(100)
+                            )
+                        }
+                        if (itemsList.isNotEmpty()) {
+                            batch.set(
+                                tenantRef.collection("transactions").document(docId),
+                                mapOf(
+                                    "userId" to targetId,
+                                    "receiptNumber" to tx.receiptNumber.trim().ifBlank { "CGR-MIG-$docId" }.take(60),
+                                    "cashierName" to tx.cashierName.trim().ifBlank { "Kasir Utama" }.take(60),
+                                    "orderType" to if (tx.orderType in listOf("Dine-In", "Takeaway")) tx.orderType else "Dine-In",
+                                    "tableNumber" to tx.tableNumber.take(30),
+                                    "paymentMethod" to if (tx.paymentMethod in listOf("Tunai", "QRIS", "Transfer/Debit")) tx.paymentMethod else "Tunai",
+                                    "items" to itemsList,
+                                    "subtotal" to tx.subtotal.coerceAtLeast(0L),
+                                    "discountAmount" to tx.discountAmount.coerceAtLeast(0L),
+                                    "discountLabel" to tx.discountLabel.take(40),
+                                    "taxAmount" to tx.taxAmount.coerceAtLeast(0L),
+                                    "totalAmount" to tx.totalAmount.coerceAtLeast(0L),
+                                    "totalCost" to tx.totalCost.coerceAtLeast(0L),
+                                    "cashReceived" to tx.cashReceived.coerceAtLeast(0L),
+                                    "changeAmount" to tx.changeAmount.coerceAtLeast(0L),
+                                    "createdAt" to (tx.createdAt ?: FieldValue.serverTimestamp())
+                                )
+                            )
+                        }
+                    }
+                    batch.commit().await()
+                }
+            }
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, tenantRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminAddMainCashierMember(rawEmail: String): Result<Unit> {
+        val cleanEmail = rawEmail.trim().lowercase(Locale.US)
+        val targetId = LocalPosRepository.LOCAL_CASHIER_ID
+        val tenantRef = userRoot(targetId)
+        val memberKey = hashEmailKey(cleanEmail)
+        val memberRef = tenantRef.collection("members").document(memberKey)
+        return try {
+            requireUserId()
+            requireAdmin()
+            require(cleanEmail.length in 5..120 && cleanEmail.contains('@') && cleanEmail.contains('.')) {
+                "Masukkan alamat Gmail yang valid."
+            }
+            require(!isAdminEmail(cleanEmail)) {
+                "Akun Admin sudah memiliki akses penuh otomatis."
+            }
+
+            val tenantSnap = tenantRef.get(Source.SERVER).await()
+            if (!tenantSnap.exists()) {
+                throw IllegalStateException("Aktifkan Cloud Kasir Utama terlebih dahulu.")
+            }
+
+            val batch = db.batch()
+            batch.update(
+                tenantRef,
+                mapOf(
+                    "authorizedEmails" to FieldValue.arrayUnion(cleanEmail),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.set(
+                memberRef,
+                mapOf(
+                    "userId" to targetId,
+                    "email" to cleanEmail,
+                    "memberId" to memberKey,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, memberRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminRemoveMainCashierMember(rawEmail: String): Result<Unit> {
+        val cleanEmail = rawEmail.trim().lowercase(Locale.US)
+        val targetId = LocalPosRepository.LOCAL_CASHIER_ID
+        val tenantRef = userRoot(targetId)
+        val memberKey = hashEmailKey(cleanEmail)
+        val memberRef = tenantRef.collection("members").document(memberKey)
+        return try {
+            requireUserId()
+            requireAdmin()
+            val batch = db.batch()
+            batch.update(
+                tenantRef,
+                mapOf(
+                    "authorizedEmails" to FieldValue.arrayRemove(cleanEmail),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.delete(memberRef)
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, memberRef.path)
             Result.failure(e)
         }
     }

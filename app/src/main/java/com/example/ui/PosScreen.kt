@@ -35,6 +35,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BakeryDining
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -91,6 +93,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.OpenBill
 import com.example.model.CartItem
 import com.example.model.DailySalesVolumePoint
 import com.example.model.DiscountMode
@@ -149,12 +152,18 @@ fun PosScreen(
     onClearCart: () -> Unit,
     onCheckout: (PaymentMethod, Long) -> Unit,
     onSplitByItem: (Map<String, Int>, PaymentMethod, Long) -> Unit = { _, _, _ -> },
-    onSplitEqual: (List<SplitPaymentShare>) -> Unit = {}
+    onSplitEqual: (List<SplitPaymentShare>) -> Unit = {},
+    openBills: List<OpenBill> = emptyList(),
+    onSaveOpenBill: (String) -> Unit = {},
+    onResumeOpenBill: (OpenBill) -> Unit = {},
+    onDeleteOpenBill: (String) -> Unit = {}
 ) {
     var noteEditingItem by remember { mutableStateOf<CartItem?>(null) }
     var showPaymentDialog by remember { mutableStateOf(false) }
     var showSplitBillDialog by remember { mutableStateOf(false) }
     var showMobileCartSheet by remember { mutableStateOf(false) }
+    var showSaveOpenBillDialog by remember { mutableStateOf(false) }
+    var showOpenBillsSheet by remember { mutableStateOf(false) }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isSplitLayout = maxWidth >= 720.dp
@@ -172,7 +181,9 @@ fun PosScreen(
                     cartItems = cartItems,
                     onCategorySelect = onCategorySelect,
                     onSearchChange = onSearchChange,
-                    onAddToCart = onAddToCart
+                    onAddToCart = onAddToCart,
+                    openBillCount = openBills.size,
+                    onOpenBillsClick = { showOpenBillsSheet = true }
                 )
 
                 Surface(
@@ -199,6 +210,7 @@ fun PosScreen(
                         onDiscountModeChange = onDiscountModeChange,
                         onDiscountInputChange = onDiscountInputChange,
                         onClearCart = onClearCart,
+                        onSaveOpenBill = { showSaveOpenBillDialog = true },
                         onOpenSplitBill = { showSplitBillDialog = true },
                         onProceedPayment = { showPaymentDialog = true }
                     )
@@ -216,6 +228,8 @@ fun PosScreen(
                     onCategorySelect = onCategorySelect,
                     onSearchChange = onSearchChange,
                     onAddToCart = onAddToCart,
+                    openBillCount = openBills.size,
+                    onOpenBillsClick = { showOpenBillsSheet = true },
                     bottomExtraPadding = if (cartTotals.itemCount > 0) 88.dp else 12.dp
                 )
 
@@ -312,6 +326,10 @@ fun PosScreen(
                         onClearCart()
                         showMobileCartSheet = false
                     },
+                    onSaveOpenBill = {
+                        showMobileCartSheet = false
+                        showSaveOpenBillDialog = true
+                    },
                     onOpenSplitBill = {
                         showMobileCartSheet = false
                         showSplitBillDialog = true
@@ -405,6 +423,32 @@ fun PosScreen(
             }
         )
     }
+
+    if (showSaveOpenBillDialog && cartItems.isNotEmpty()) {
+        val suggested = if (orderType == OrderType.DINE_IN && tableNumber.isNotBlank()) tableNumber else orderType.label
+        SaveOpenBillDialog(
+            defaultLabel = suggested,
+            itemCount = cartTotals.itemCount,
+            estimatedSubtotal = cartTotals.subtotal,
+            onDismiss = { showSaveOpenBillDialog = false },
+            onConfirmSave = { label ->
+                showSaveOpenBillDialog = false
+                onSaveOpenBill(label)
+            }
+        )
+    }
+
+    if (showOpenBillsSheet) {
+        OpenBillsBottomSheet(
+            bills = openBills,
+            onDismiss = { showOpenBillsSheet = false },
+            onResumeBill = { bill ->
+                showOpenBillsSheet = false
+                onResumeOpenBill(bill)
+            },
+            onDeleteBill = onDeleteOpenBill
+        )
+    }
 }
 
 @Composable
@@ -418,6 +462,8 @@ private fun MenuCatalogPane(
     onCategorySelect: (MenuCategory) -> Unit,
     onSearchChange: (String) -> Unit,
     onAddToCart: (MenuItem) -> Unit,
+    openBillCount: Int = 0,
+    onOpenBillsClick: () -> Unit = {},
     bottomExtraPadding: androidx.compose.ui.unit.Dp = 12.dp
 ) {
     Column(
@@ -425,24 +471,59 @@ private fun MenuCatalogPane(
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchChange,
-            placeholder = { Text("Cari kopi, makanan, camilan...") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                if (searchQuery.isNotBlank()) {
-                    IconButton(onClick = { onSearchChange("") }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Hapus pencarian")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text("Cari kopi, makanan, camilan...") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (searchQuery.isNotBlank()) {
+                        IconButton(onClick = { onSearchChange("") }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Hapus pencarian")
+                        }
                     }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("pos_search_input")
+            )
+
+            Surface(
+                onClick = onOpenBillsClick,
+                shape = RoundedCornerShape(16.dp),
+                color = if (openBillCount > 0) ForestGreen else PureWhite,
+                border = androidx.compose.foundation.BorderStroke(1.2.dp, ForestGreen),
+                modifier = Modifier
+                    .height(56.dp)
+                    .testTag("open_bills_toolbar_button")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bookmarks,
+                        contentDescription = "Open Bill",
+                        tint = if (openBillCount > 0) PureWhite else ForestGreen,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (openBillCount > 0) "Bill ($openBillCount)" else "Bill",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (openBillCount > 0) PureWhite else ForestGreen,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("pos_search_input")
-        )
+            }
+        }
 
         Spacer(modifier = Modifier.height(10.dp))
 
@@ -717,6 +798,7 @@ private fun OrderCartPanel(
     onDiscountModeChange: (DiscountMode) -> Unit,
     onDiscountInputChange: (String) -> Unit,
     onClearCart: () -> Unit,
+    onSaveOpenBill: () -> Unit = {},
     onOpenSplitBill: () -> Unit,
     onProceedPayment: () -> Unit
 ) {
@@ -742,10 +824,21 @@ private fun OrderCartPanel(
                 )
             }
             if (cartItems.isNotEmpty()) {
-                TextButton(onClick = onClearCart) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = DangerRed, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Kosongkan", color = DangerRed)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onSaveOpenBill,
+                        modifier = Modifier.testTag("save_open_bill_button")
+                    ) {
+                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Tahan pesanan", tint = ForestGreen, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Tahan", color = ForestGreen, fontWeight = FontWeight.Bold)
+                    }
+                    IconButton(
+                        onClick = onClearCart,
+                        modifier = Modifier.testTag("clear_cart_button")
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Kosongkan keranjang", tint = DangerRed, modifier = Modifier.size(20.dp))
+                    }
                 }
             }
         }
@@ -843,22 +936,20 @@ private fun OrderCartPanel(
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     IconButton(
-                                        onClick = { onUpdateQty(item.menu.id, -1) },
-                                        modifier = Modifier.size(40.dp)
+                                        onClick = { onUpdateQty(item.menu.id, -1) }
                                     ) {
-                                        Icon(Icons.Rounded.Remove, contentDescription = "Kurangi")
+                                        Icon(Icons.Rounded.Remove, contentDescription = "Kurangi", modifier = Modifier.size(20.dp))
                                     }
                                     Text(
                                         text = "${item.quantity}",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 6.dp)
+                                        modifier = Modifier.padding(horizontal = 4.dp)
                                     )
                                     IconButton(
-                                        onClick = { onUpdateQty(item.menu.id, 1) },
-                                        modifier = Modifier.size(40.dp)
+                                        onClick = { onUpdateQty(item.menu.id, 1) }
                                     ) {
-                                        Icon(Icons.Rounded.Add, contentDescription = "Tambah")
+                                        Icon(Icons.Rounded.Add, contentDescription = "Tambah", modifier = Modifier.size(20.dp))
                                     }
                                 }
                             }
@@ -1091,30 +1182,35 @@ private fun CheckoutPaymentDialog(
                             .testTag("cash_received_input")
                     )
 
+                    val smartQuickAmounts = remember(totalAmount) {
+                        val roundUp10 = ((totalAmount + 9_999L) / 10_000L) * 10_000L
+                        val roundUp50 = ((totalAmount + 49_999L) / 50_000L) * 50_000L
+                        val roundUp100 = ((totalAmount + 99_999L) / 100_000L) * 100_000L
+                        listOf(roundUp10, 50_000L, roundUp50, 100_000L, roundUp100)
+                            .filter { it > totalAmount }
+                            .distinct()
+                            .sorted()
+                            .take(3)
+                    }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         OutlinedButton(
                             onClick = { cashInput = totalAmount.toString() },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Text("Uang Pas", style = MaterialTheme.typography.labelSmall)
                         }
-                        OutlinedButton(
-                            onClick = { cashInput = "50000" },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) {
-                            Text("50rb", style = MaterialTheme.typography.labelSmall)
-                        }
-                        OutlinedButton(
-                            onClick = { cashInput = "100000" },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) {
-                            Text("100rb", style = MaterialTheme.typography.labelSmall)
+                        smartQuickAmounts.forEach { amount ->
+                            OutlinedButton(
+                                onClick = { cashInput = amount.toString() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text("${amount / 1_000L}rb", style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
 

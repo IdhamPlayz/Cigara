@@ -8,10 +8,23 @@
         "userId": { "type": "string", "description": "Authenticated store owner UID." },
         "ownerEmail": { "type": "string", "description": "Google account email of the store owner." },
         "storeName": { "type": "string", "description": "Current store display name." },
+        "authorizedEmails": { "type": "array", "items": { "type": "string" }, "description": "Optional Admin-managed list of verified Gmail addresses allowed to access the shared Kasir Utama store." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server update timestamp." }
       },
       "required": ["userId", "ownerEmail", "storeName", "createdAt", "updatedAt"]
+    },
+    "MainCashierMember": {
+      "title": "MainCashierMember",
+      "description": "Authorized Google account entry indexed by SHA-256 email hash for zero-leak Kasir Utama membership checks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Shared store ID (local_pin_cashier)." },
+        "email": { "type": "string", "description": "Lowercase verified Gmail address of authorized cashier." },
+        "memberId": { "type": "string", "description": "64-char SHA-256 hex key of lowercase email." },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "memberId", "createdAt"]
     },
     "Subscription": {
       "title": "Subscription",
@@ -45,6 +58,10 @@
         "receiptFooter": { "type": "string" },
         "taxEnabled": { "type": "boolean" },
         "taxPercent": { "type": "integer" },
+        "cashierPinHash": { "type": "string", "description": "Optional SHA-256 hash of store cashier PIN (64 hex chars)." },
+        "cashierPinLength": { "type": "integer", "description": "Optional cashier PIN digit length (4-6)." },
+        "cashierPinEnabled": { "type": "boolean", "description": "Optional toggle for daily PIN lock screen on linked device." },
+        "cashierPinUpdatedAtMs": { "type": "integer", "description": "Epoch millis of latest cashier PIN change or admin reset." },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -144,6 +161,10 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/TenantProfile" },
       "description": "Registered store directory entry for Admin management."
+    },
+    "/users/{userId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/MainCashierMember" },
+      "description": "Admin-managed authorized Gmail accounts for the shared Kasir Utama cloud store."
     },
     "/users/{userId}/subscription/{subId}": {
       "schema": { "$ref": "#/entities/Subscription" },

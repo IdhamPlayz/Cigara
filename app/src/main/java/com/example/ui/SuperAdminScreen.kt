@@ -28,12 +28,16 @@ import androidx.compose.material.icons.rounded.AddCircle
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.LockReset
+import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Storefront
@@ -76,8 +80,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.LocalPosRepository
+import com.example.model.AdminBranchSnapshot
+import com.example.model.AdminMonitorRange
 import com.example.model.DatabaseBackupResult
 import com.example.model.Formatters
+import com.example.model.MainCashierMember
 import com.example.model.SubscriptionPayment
 import com.example.model.TenantProfile
 import com.example.model.UiState
@@ -123,7 +130,15 @@ fun AdminDashboardScreen(
     onDownloadBackup: (onReady: (DatabaseBackupResult) -> Unit) -> Unit,
     onBackupFeedback: (String) -> Unit,
     onResetCashierPinToDefault: () -> Unit = {},
-    onSetCustomCashierPin: (String) -> Unit = {}
+    onSetCustomCashierPin: (String) -> Unit = {},
+    adminMonitorRange: AdminMonitorRange = AdminMonitorRange.TODAY,
+    adminBranchSnapshot: AdminBranchSnapshot = AdminBranchSnapshot(),
+    onSelectAdminMonitorRange: (AdminMonitorRange) -> Unit = {},
+    isMainStoreCloudActive: Boolean = false,
+    mainCashierMembersState: UiState<List<MainCashierMember>> = UiState.Success(emptyList()),
+    onActivateMainStoreCloud: () -> Unit = {},
+    onAddMainCashierEmail: (String) -> Unit = {},
+    onRemoveMainCashierEmail: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -166,6 +181,7 @@ fun AdminDashboardScreen(
     var customPinError by remember { mutableStateOf<String?>(null) }
     var customVoucherCode by remember { mutableStateOf("") }
     var voucherDaysText by remember { mutableStateOf("30") }
+    var newCashierEmail by remember { mutableStateOf("") }
 
     var monthlyPriceText by remember(selectedUid, sub?.priceMonthly) {
         mutableStateOf((sub?.priceMonthly ?: 150_000L).toString())
@@ -396,7 +412,7 @@ fun AdminDashboardScreen(
                             val tenants = tenantsState.data
                             if (tenants.isEmpty()) {
                                 Text(
-                                    text = "Belum ada toko klien yang masuk. Toko dari Mode Kasir PIN maupun pengguna yang login dengan Google akan otomatis muncul di sini.",
+                                    text = "Belum ada toko klien yang masuk. Toko yang menghubungkan perangkat via Google maupun Kasir PIN Lokal akan muncul di sini.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = SlateMuted
                                 )
@@ -453,9 +469,22 @@ fun AdminDashboardScreen(
                                                                 shape = RoundedCornerShape(6.dp)
                                                             ) {
                                                                 Text(
-                                                                    text = "Kasir PIN",
+                                                                    text = if (isMainStoreCloudActive) "Utama • Cloud" else "PIN Lokal",
                                                                     style = MaterialTheme.typography.labelSmall,
                                                                     color = ForestGreenDark,
+                                                                    fontWeight = FontWeight.SemiBold,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        } else {
+                                                            Surface(
+                                                                color = if (isSelected) PureWhite else ForestGreenSoft,
+                                                                shape = RoundedCornerShape(6.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = "Cabang Online",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = ForestGreen,
                                                                     fontWeight = FontWeight.SemiBold,
                                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                                 )
@@ -488,8 +517,176 @@ fun AdminDashboardScreen(
             }
         }
 
-        // License Status & Quick Controls for selected client
+        // Live Branch Monitoring & License Controls for selected client
         if (selectedTenant != null) {
+            item {
+                AdminBranchMonitorCard(
+                    storeName = selectedTenant.storeName.ifBlank { "Toko Cigara POS" },
+                    isLocalStore = selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID && !isMainStoreCloudActive,
+                    snapshot = adminBranchSnapshot,
+                    selectedRange = adminMonitorRange,
+                    onSelectRange = onSelectAdminMonitorRange
+                )
+            }
+
+            if (selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = PureWhite),
+                        border = BorderStroke(1.dp, if (isMainStoreCloudActive) ForestGreen.copy(alpha = 0.5f) else BorderOutline)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isMainStoreCloudActive) Icons.Rounded.CloudDone else Icons.Rounded.CloudSync,
+                                        contentDescription = null,
+                                        tint = ForestGreen
+                                    )
+                                    Text(
+                                        text = "Kasir Utama Multi-Device",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = ForestGreen
+                                    )
+                                }
+                                Surface(
+                                    color = if (isMainStoreCloudActive) ForestGreenSoft else RosePinkSoft,
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (isMainStoreCloudActive) "CLOUD AKTIF" else "LOKAL",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isMainStoreCloudActive) ForestGreenDark else SlateDark,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "Hubungkan semua HP kasir dengan PIN & data yang sama. Cukup Login Gmail / Google sekali di HP kasir memakai Gmail yang didaftarkan di bawah.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SlateMuted
+                            )
+
+                            if (!isMainStoreCloudActive) {
+                                Button(
+                                    onClick = onActivateMainStoreCloud,
+                                    enabled = !isBusy,
+                                    colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("activate_main_store_cloud_button")
+                                ) {
+                                    Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Aktifkan Cloud Multi-Device", fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = newCashierEmail,
+                                        onValueChange = { newCashierEmail = it.trim() },
+                                        label = { Text("Gmail Kasir") },
+                                        placeholder = { Text("kasir1@gmail.com") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("admin_add_cashier_email_input")
+                                    )
+                                    Button(
+                                        onClick = {
+                                            if (newCashierEmail.isNotBlank()) {
+                                                onAddMainCashierEmail(newCashierEmail)
+                                                newCashierEmail = ""
+                                            }
+                                        },
+                                        enabled = !isBusy && newCashierEmail.contains('@'),
+                                        colors = ButtonDefaults.buttonColors(containerColor = ForestGreen),
+                                        modifier = Modifier
+                                            .height(52.dp)
+                                            .testTag("admin_add_cashier_email_button")
+                                    ) {
+                                        Icon(Icons.Rounded.PersonAdd, contentDescription = "Tambah Gmail Kasir", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+
+                                val memberList = (mainCashierMembersState as? UiState.Success)?.data.orEmpty()
+                                if (memberList.isEmpty()) {
+                                    Surface(
+                                        color = SoftSurface,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Belum ada Gmail kasir terdaftar. Tambahkan Gmail untuk menyinkronkan HP lain ke Kasir Utama.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = SlateMuted,
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        memberList.forEach { member ->
+                                            Surface(
+                                                color = ForestGreenSoft,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = member.email,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = ForestGreenDark,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    IconButton(
+                                                        onClick = { onRemoveMainCashierEmail(member.email) },
+                                                        enabled = !isBusy
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Delete,
+                                                            contentDescription = "Hapus akses ${member.email}",
+                                                            tint = DangerRed,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 Card(
                     shape = RoundedCornerShape(18.dp),
@@ -616,7 +813,9 @@ fun AdminDashboardScreen(
                             )
                         }
 
-                        if (selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                        val isSelectedSelfAdmin = selectedTenant.userId == currentUserId
+                        val isSelectedLocalPin = selectedTenant.userId == LocalPosRepository.LOCAL_CASHIER_ID
+                        if (!isSelectedSelfAdmin) {
                             OutlinedButton(
                                 onClick = {
                                     customNewPin = ""
@@ -637,11 +836,18 @@ fun AdminDashboardScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Reset PIN Kasir Utama", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = when {
+                                        isSelectedLocalPin && isMainStoreCloudActive -> "Reset PIN Kasir Utama (Semua HP)"
+                                        isSelectedLocalPin -> "Reset PIN Kasir Lokal"
+                                        else -> "Reset PIN Kasir (Sync Cloud)"
+                                    },
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         } else {
                             Text(
-                                text = "Catatan: Password akun Google klien dikelola langsung oleh Google. Reset PIN hanya berlaku untuk toko Mode Kasir PIN.",
+                                text = "Akun Admin login menggunakan verifikasi Google.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SlateMuted
                             )
@@ -903,6 +1109,7 @@ fun AdminDashboardScreen(
     }
 
     if (showResetPinDialog) {
+        val isLocalTarget = selectedTenant?.userId == LocalPosRepository.LOCAL_CASHIER_ID
         AlertDialog(
             onDismissRequest = { showResetPinDialog = false },
             icon = {
@@ -914,7 +1121,11 @@ fun AdminDashboardScreen(
             },
             title = {
                 Text(
-                    text = "Reset PIN Kasir Utama",
+                    text = when {
+                        isLocalTarget && isMainStoreCloudActive -> "Reset PIN Kasir Utama (Semua HP)"
+                        isLocalTarget -> "Reset PIN Kasir Lokal"
+                        else -> "Reset PIN Kasir Cabang"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = ForestGreen,
                     fontWeight = FontWeight.Bold
@@ -923,7 +1134,14 @@ fun AdminDashboardScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Jika PIN Kasir Utama lupa atau hilang di perangkat ini, Anda bisa meresetnya kembali ke 1234 atau menetapkan PIN baru (4–6 angka).",
+                        text = when {
+                            isLocalTarget && isMainStoreCloudActive ->
+                                "PIN baru akan dikirim ke server dan otomatis menggantikan PIN di seluruh HP Kasir Utama yang terhubung saat online."
+                            isLocalTarget ->
+                                "Jika PIN Kasir Lokal lupa di perangkat ini, Anda bisa meresetnya kembali ke 1234 atau menetapkan PIN baru (4–6 angka)."
+                            else ->
+                                "PIN baru akan dikirim ke server dan otomatis menggantikan PIN layar kunci di perangkat ${selectedTenant?.storeName ?: "cabang ini"} saat terhubung internet."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = SlateDark
                     )

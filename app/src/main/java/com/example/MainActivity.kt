@@ -92,8 +92,10 @@ import com.example.data.CigaraRepository
 import com.example.data.FirestoreProvider
 import com.example.data.LocalPosRepository
 import com.example.data.NetworkMonitor
+import com.example.data.OpenBillManager
 import com.example.data.PinConfig
 import com.example.data.PinPreferencesManager
+import com.example.model.UiState
 import com.example.ui.AuthScreen
 import com.example.ui.HistoryScreen
 import com.example.ui.MenuManagementScreen
@@ -103,6 +105,7 @@ import com.example.ui.SettingsScreen
 import com.example.ui.SubscriptionLockOverlay
 import com.example.ui.AdminDashboardScreen
 import com.example.ui.DashboardTopLeftNotification
+import com.example.ui.PinLockScreen
 import com.example.ui.ThermalReceiptDialog
 import com.example.ui.signOutCigara
 import com.example.ui.theme.CigaraPosTheme
@@ -166,22 +169,73 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun CigaraAppRoot(auth: FirebaseAuth = Firebase.auth) {
+    val context = LocalContext.current
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
     val user = currentUser
     var isPinCashierUnlocked by rememberSaveable { mutableStateOf(false) }
 
     when {
         user != null -> {
-            LaunchedEffect(user.uid) {
+            val isAdminEmail = remember(user.email) { CigaraRepository.isAdminEmail(user.email) }
+            var isCheckingMainAccess by remember(user.uid) { mutableStateOf(!isAdminEmail) }
+            var isSharedMainMember by remember(user.uid) { mutableStateOf(false) }
+
+            LaunchedEffect(user.uid, user.email, isAdminEmail) {
                 isPinCashierUnlocked = false
+                if (!isAdminEmail) {
+                    isCheckingMainAccess = true
+                    isSharedMainMember = CigaraRepository(FirestoreProvider.getDatabase(context))
+                        .isAuthorizedMainCashier(user.email)
+                    isCheckingMainAccess = false
+                } else {
+                    isSharedMainMember = false
+                    isCheckingMainAccess = false
+                }
             }
-            key(user.uid) {
-                CigaraAuthenticatedShell(
-                    currentUserId = user.uid,
-                    userEmail = user.email.orEmpty(),
-                    isLocalPinMode = false,
-                    onExitLocalPinMode = {}
-                )
+
+            if (isCheckingMainAccess) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ForestGreenLogo)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.cigara_logo),
+                            contentDescription = "Cigara Logo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(96.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                        )
+                        CircularProgressIndicator(color = RosePink)
+                        Text(
+                            text = "Menghubungkan ke server Cigara...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PureWhite
+                        )
+                    }
+                }
+            } else {
+                val resolvedStoreId = if (isSharedMainMember) {
+                    LocalPosRepository.LOCAL_CASHIER_ID
+                } else {
+                    user.uid
+                }
+                key("${user.uid}_${resolvedStoreId}_$isSharedMainMember") {
+                    CigaraAuthenticatedShell(
+                        currentUserId = resolvedStoreId,
+                        userEmail = user.email.orEmpty(),
+                        isLocalPinMode = false,
+                        isSharedMainStore = isSharedMainMember,
+                        onExitLocalPinMode = {}
+                    )
+                }
             }
         }
         isPinCashierUnlocked -> {
@@ -190,6 +244,7 @@ fun CigaraAppRoot(auth: FirebaseAuth = Firebase.auth) {
                     currentUserId = LocalPosRepository.LOCAL_CASHIER_ID,
                     userEmail = "",
                     isLocalPinMode = true,
+                    isSharedMainStore = false,
                     onExitLocalPinMode = { isPinCashierUnlocked = false }
                 )
             }
@@ -209,6 +264,7 @@ private fun CigaraAuthenticatedShell(
     currentUserId: String,
     userEmail: String,
     isLocalPinMode: Boolean,
+    isSharedMainStore: Boolean = false,
     onExitLocalPinMode: () -> Unit
 ) {
     val context = LocalContext.current
@@ -219,24 +275,25 @@ private fun CigaraAuthenticatedShell(
     }
 
     val viewModel: PosViewModel = viewModel(
-        key = "${currentUserId}_${isAdmin}_$isLocalPinMode",
+        key = "${currentUserId}_${isAdmin}_${isLocalPinMode}_$isSharedMainStore",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val networkMonitor = NetworkMonitor(app)
                 val dataSource = if (isLocalPinMode) {
-                    LocalPosRepository(app)
+                    LocalPosRepository.getInstance(app)
                 } else {
                     CigaraRepository(FirestoreProvider.getDatabase(app))
                 }
-                val localStoreRepo = if (isAdmin) LocalPosRepository(app) else null
+                val localStoreRepo = if (isAdmin) LocalPosRepository.getInstance(app) else null
                 PosViewModel(
                     repository = dataSource,
                     currentUserId = currentUserId,
                     isAdminAccount = isAdmin,
                     networkMonitor = networkMonitor,
                     isLocalPinMode = isLocalPinMode,
-                    localStoreRepository = localStoreRepo
+                    localStoreRepository = localStoreRepo,
+                    isSharedMainStore = isSharedMainStore
                 )
             }
         }
@@ -262,6 +319,10 @@ private fun CigaraAuthenticatedShell(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(currentUserId, isLocalPinMode) {
+        viewModel.initializeAndSyncServerClock()
+    }
+
     val subSummary by viewModel.subscriptionSummary.collectAsStateWithLifecycle()
     val menusState by viewModel.menusState.collectAsStateWithLifecycle()
     val transactionsState by viewModel.transactionsState.collectAsStateWithLifecycle()
@@ -273,6 +334,10 @@ private fun CigaraAuthenticatedShell(
     val adminSubSummary by viewModel.adminSubscriptionSummary.collectAsStateWithLifecycle()
     val adminVouchersState by viewModel.adminVouchersState.collectAsStateWithLifecycle()
     val adminPaymentsState by viewModel.adminPaymentsState.collectAsStateWithLifecycle()
+    val adminMonitorRange by viewModel.adminMonitorRange.collectAsStateWithLifecycle()
+    val adminBranchSnapshot by viewModel.adminBranchSnapshot.collectAsStateWithLifecycle()
+    val isMainStoreCloudActive by viewModel.isMainStoreCloudActive.collectAsStateWithLifecycle()
+    val mainCashierMembersState by viewModel.mainCashierMembersState.collectAsStateWithLifecycle()
 
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -307,9 +372,40 @@ private fun CigaraAuthenticatedShell(
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_POS
 
     val pinManager = remember(context) { PinPreferencesManager(context) }
-    val cashierPinConfig by pinManager.observeCashierPinConfig()
-        .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = true))
+    val pinScopeId = remember(currentUserId, isLocalPinMode) {
+        if (isLocalPinMode) PinPreferencesManager.CASHIER_PIN_SCOPE else currentUserId
+    }
+    val openBillManager = remember(context, pinScopeId) { OpenBillManager(context, pinScopeId) }
+    val openBills by openBillManager.billsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val cashierPinConfig by pinManager.observePinConfig(pinScopeId)
+        .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = false))
+    var isSessionPinUnlocked by rememberSaveable(currentUserId, isLocalPinMode) {
+        mutableStateOf(isLocalPinMode)
+    }
     var pinFeedbackMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(
+        isLocalPinMode,
+        isAdmin,
+        pinScopeId,
+        settings.cashierPinHash,
+        settings.cashierPinLength,
+        settings.cashierPinEnabled,
+        settings.cashierPinUpdatedAtMs
+    ) {
+        if (!isLocalPinMode && !isAdmin && settings.cashierPinUpdatedAtMs > 0L) {
+            val applied = pinManager.applyRemotePinIfNewer(
+                userId = pinScopeId,
+                remoteHash = settings.cashierPinHash,
+                remoteLength = settings.cashierPinLength,
+                remoteEnabled = settings.cashierPinEnabled,
+                remoteUpdatedAtMs = settings.cashierPinUpdatedAtMs
+            )
+            if (applied && settings.cashierPinEnabled) {
+                isSessionPinUnlocked = false
+            }
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(statusMessage) {
@@ -336,7 +432,7 @@ private fun CigaraAuthenticatedShell(
         viewModel.dismissDashboardNotification(currentNotif.id)
     }
 
-    if (!isLocalPinMode && !isAdmin && !subSummary.isReady) {
+    if (!isLocalPinMode && !isAdmin && (!subSummary.isReady || !cashierPinConfig.isLoaded || settings.userId != currentUserId)) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -426,25 +522,85 @@ private fun CigaraAuthenticatedShell(
                     onDownloadBackup = viewModel::exportDatabaseBackup,
                     onBackupFeedback = viewModel::notifyBackupResult,
                     onResetCashierPinToDefault = {
-                        scope.launch {
-                            pinManager.resetCashierPinToDefault()
-                            viewModel.notifyBackupResult("PIN Kasir Utama berhasil direset ke 1234.")
+                        if (selectedTenant?.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                            scope.launch {
+                                pinManager.resetCashierPinToDefault()
+                                if (isMainStoreCloudActive) {
+                                    viewModel.adminResetSelectedTenantPin(PinPreferencesManager.DEFAULT_PIN)
+                                } else {
+                                    viewModel.notifyBackupResult("PIN Kasir Lokal berhasil direset ke 1234.")
+                                }
+                            }
+                        } else {
+                            viewModel.adminResetSelectedTenantPin(PinPreferencesManager.DEFAULT_PIN)
                         }
                     },
                     onSetCustomCashierPin = { newPin ->
-                        scope.launch {
-                            pinManager.adminSetCashierPin(newPin)
-                                .onSuccess {
-                                    viewModel.notifyBackupResult("PIN Kasir Utama berhasil diperbarui ke PIN baru.")
-                                }
-                                .onFailure { err ->
-                                    viewModel.notifyBackupResult(err.localizedMessage ?: "Gagal mereset PIN Kasir.")
-                                }
+                        if (selectedTenant?.userId == LocalPosRepository.LOCAL_CASHIER_ID) {
+                            scope.launch {
+                                pinManager.adminSetCashierPin(newPin)
+                                    .onSuccess {
+                                        if (isMainStoreCloudActive) {
+                                            viewModel.adminResetSelectedTenantPin(newPin)
+                                        } else {
+                                            viewModel.notifyBackupResult("PIN Kasir Lokal berhasil diperbarui ke PIN baru.")
+                                        }
+                                    }
+                                    .onFailure { err ->
+                                        viewModel.notifyBackupResult(err.localizedMessage ?: "Gagal mereset PIN Kasir.")
+                                    }
+                            }
+                        } else {
+                            viewModel.adminResetSelectedTenantPin(newPin)
                         }
-                    }
+                    },
+                    adminMonitorRange = adminMonitorRange,
+                    adminBranchSnapshot = adminBranchSnapshot,
+                    onSelectAdminMonitorRange = viewModel::setAdminMonitorRange,
+                    isMainStoreCloudActive = isMainStoreCloudActive,
+                    mainCashierMembersState = mainCashierMembersState,
+                    onActivateMainStoreCloud = {
+                        scope.launch {
+                            val localPinCfg = pinManager.getPinSnapshot(PinPreferencesManager.CASHIER_PIN_SCOPE)
+                            val cloudPinHash = if (localPinCfg.isDefaultPin) {
+                                PinPreferencesManager.computePinHash(
+                                    LocalPosRepository.LOCAL_CASHIER_ID,
+                                    PinPreferencesManager.DEFAULT_PIN
+                                )
+                            } else {
+                                ""
+                            }
+                            viewModel.adminActivateMainStoreCloud(
+                                pinHash = cloudPinHash,
+                                pinLength = if (localPinCfg.isDefaultPin) PinPreferencesManager.DEFAULT_PIN.length else PinPreferencesManager.MIN_PIN_LENGTH,
+                                pinEnabled = localPinCfg.isEnabled,
+                                pinUpdatedAtMs = localPinCfg.updatedAtMs
+                            )
+                        }
+                    },
+                    onAddMainCashierEmail = viewModel::adminAddMainCashierEmail,
+                    onRemoveMainCashierEmail = viewModel::adminRemoveMainCashierEmail
                 )
             }
         }
+        return
+    }
+
+    // Daily PIN lock gate for Google-linked branch/store devices (stays signed in to Google)
+    if (!isLocalPinMode && !isAdmin && cashierPinConfig.isLoaded && cashierPinConfig.isEnabled && !isSessionPinUnlocked) {
+        PinLockScreen(
+            storeName = settings.storeName,
+            userEmail = userEmail,
+            pinConfig = cashierPinConfig,
+            onVerifyPin = { candidate -> pinManager.verifyPin(pinScopeId, candidate) },
+            onUnlocked = { isSessionPinUnlocked = true },
+            onResetAndSignOut = {
+                scope.launch {
+                    pinManager.clearPinCache(pinScopeId)
+                    signOutCigara(credentialManager, scope)
+                }
+            }
+        )
         return
     }
 
@@ -490,7 +646,8 @@ private fun CigaraAuthenticatedShell(
                                         )
                                         Text(
                                             text = when {
-                                                isLocalPinMode -> "Mode Kasir PIN • ${settings.cashierName}"
+                                                isLocalPinMode -> "Kasir Offline (PIN) • ${settings.cashierName}"
+                                                isSharedMainStore -> "Kasir Utama Cloud • ${settings.cashierName}"
                                                 isAdmin -> "Mode Kasir Admin • ${settings.cashierName}"
                                                 else -> "Aktif ${subSummary.remainingDays} hari • ${settings.cashierName}"
                                             },
@@ -740,7 +897,43 @@ private fun CigaraAuthenticatedShell(
                                     onClearCart = viewModel::clearCart,
                                     onCheckout = viewModel::checkout,
                                     onSplitByItem = viewModel::checkoutSplitByItem,
-                                    onSplitEqual = viewModel::checkoutSplitEqual
+                                    onSplitEqual = viewModel::checkoutSplitEqual,
+                                    openBills = openBills,
+                                    onSaveOpenBill = { label ->
+                                        scope.launch {
+                                            val saved = openBillManager.saveBill(
+                                                label = label,
+                                                orderType = orderType,
+                                                tableNumber = tableNumber,
+                                                discountMode = discountMode,
+                                                discountInput = discountInput,
+                                                cartItems = cartItems
+                                            )
+                                            viewModel.clearCart()
+                                            viewModel.notifyBackupResult("Open Bill '${saved.label}' disimpan.")
+                                        }
+                                    },
+                                    onResumeOpenBill = { bill ->
+                                        scope.launch {
+                                            val latestMenus = (menusState as? UiState.Success)?.data.orEmpty()
+                                            val restoredItems = openBillManager.toCartItems(bill, latestMenus)
+                                            openBillManager.deleteBill(bill.id)
+                                            viewModel.restoreOpenBillCart(
+                                                label = bill.label,
+                                                orderType = bill.orderType,
+                                                tableNumber = bill.tableNumber,
+                                                discountMode = bill.discountMode,
+                                                discountInput = bill.discountInput,
+                                                items = restoredItems
+                                            )
+                                        }
+                                    },
+                                    onDeleteOpenBill = { billId ->
+                                        scope.launch {
+                                            openBillManager.deleteBill(billId)
+                                            viewModel.notifyBackupResult("Open Bill dihapus.")
+                                        }
+                                    }
                                 )
                             }
 
@@ -786,24 +979,47 @@ private fun CigaraAuthenticatedShell(
                                     userEmail = userEmail,
                                     isBusy = isBusy,
                                     isLocalPinMode = isLocalPinMode,
+                                    isSharedMainStore = isSharedMainStore,
                                     pinConfig = cashierPinConfig,
                                     onSaveSettings = viewModel::updateSettings,
                                     onTogglePinEnabled = { enabled ->
                                         scope.launch {
-                                            pinManager.setCashierPinEnabled(enabled)
+                                            val updatedAtMs = pinManager.setPinEnabled(pinScopeId, enabled)
+                                            if (!isLocalPinMode && !isAdmin) {
+                                                val hash = pinManager.getPinHash(pinScopeId)
+                                                viewModel.syncCashierPinToCloud(
+                                                    pinHash = hash,
+                                                    pinLength = cashierPinConfig.pinLength,
+                                                    pinEnabled = enabled,
+                                                    updatedAtMs = updatedAtMs
+                                                )
+                                            }
                                             pinFeedbackMessage = if (enabled) {
-                                                "Kunci PIN di tampilan awal diaktifkan."
+                                                "Kunci PIN harian diaktifkan."
                                             } else {
-                                                "Kunci PIN di tampilan awal dinonaktifkan."
+                                                "Kunci PIN harian dinonaktifkan."
                                             }
                                         }
                                     },
                                     onChangePin = { currentPin, newPin, onDone ->
                                         scope.launch {
-                                            pinManager.changeCashierPin(currentPin, newPin)
-                                                .onSuccess {
+                                            pinManager.changePin(pinScopeId, currentPin, newPin)
+                                                .onSuccess { updatedAtMs ->
+                                                    if (!isLocalPinMode && !isAdmin) {
+                                                        val cleanNew = newPin.trim()
+                                                        viewModel.syncCashierPinToCloud(
+                                                            pinHash = PinPreferencesManager.computePinHash(pinScopeId, cleanNew),
+                                                            pinLength = cleanNew.length,
+                                                            pinEnabled = true,
+                                                            updatedAtMs = updatedAtMs
+                                                        )
+                                                    }
                                                     onDone()
-                                                    pinFeedbackMessage = "PIN masuk berhasil diperbarui."
+                                                    pinFeedbackMessage = if (!isLocalPinMode && !isAdmin) {
+                                                        "PIN masuk diperbarui & tersinkron ke server."
+                                                    } else {
+                                                        "PIN masuk berhasil diperbarui."
+                                                    }
                                                 }
                                                 .onFailure { err ->
                                                     pinFeedbackMessage = err.localizedMessage ?: "Gagal mengubah PIN."
@@ -814,7 +1030,7 @@ private fun CigaraAuthenticatedShell(
                                         if (isLocalPinMode) {
                                             onExitLocalPinMode()
                                         } else {
-                                            signOutCigara(credentialManager, scope)
+                                            isSessionPinUnlocked = false
                                         }
                                     },
                                     onOpenRenewalSheet = { showManualRenewalSheet = true },

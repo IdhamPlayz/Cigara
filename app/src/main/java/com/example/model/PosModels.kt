@@ -70,8 +70,19 @@ data class TenantProfile(
     val userId: String = "",
     val ownerEmail: String = "",
     val storeName: String = "CIGARA - COFFEE AND EATERY",
+    val authorizedEmails: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class MainCashierMember(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val email: String = "",
+    val memberId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
 )
 
 @Keep
@@ -103,6 +114,10 @@ data class StoreSettings(
     val receiptFooter: String = "Terima kasih atas kunjungan Anda! Sampai jumpa kembali.",
     val taxEnabled: Boolean = true,
     val taxPercent: Long = 10L,
+    val cashierPinHash: String = "",
+    val cashierPinLength: Int = 4,
+    val cashierPinEnabled: Boolean = true,
+    val cashierPinUpdatedAtMs: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

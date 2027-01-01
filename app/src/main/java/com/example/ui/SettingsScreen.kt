@@ -81,6 +81,7 @@ fun SettingsScreen(
     userEmail: String,
     isBusy: Boolean,
     isLocalPinMode: Boolean = false,
+    isSharedMainStore: Boolean = false,
     pinConfig: PinConfig = PinConfig(),
     onSaveSettings: (
         storeName: String,
@@ -510,14 +511,20 @@ fun SettingsScreen(
                         )
                     }
 
+                    Text(
+                        text = when {
+                            isSharedMainStore -> "PIN ini tersinkron ke seluruh HP Kasir Utama & bisa direset dari Panel Admin."
+                            isLocalPinMode -> "Untuk sinkron banyak HP & kontrol jarak jauh Admin, gunakan Login Gmail / Google."
+                            else -> "PIN cabang tersinkron ke server & dapat direset dari Panel Admin."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateMuted
+                    )
+
                     HorizontalDivider(color = BorderOutline)
 
                     Text(
-                        text = if (pinConfig.isDefaultPin) {
-                            "Ubah PIN Masuk (PIN bawaan saat ini: 1234)"
-                        } else {
-                            "Ubah PIN Masuk (4 - 6 angka)"
-                        },
+                        text = "Ubah PIN Masuk (4 - 6 angka)",
                         style = MaterialTheme.typography.labelLarge,
                         color = SlateDark,
                         fontWeight = FontWeight.SemiBold
@@ -529,7 +536,7 @@ fun SettingsScreen(
                         value = currentPin,
                         onValueChange = { currentPin = it.filter { c -> c.isDigit() }.take(6) },
                         label = { Text("PIN Saat Ini") },
-                        placeholder = { if (pinConfig.isDefaultPin) Text("Default: 1234") else Text("Masukkan PIN lama") },
+                        placeholder = { Text("Masukkan PIN lama") },
                         visualTransformation = pinTransformation,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                         trailingIcon = {
@@ -631,7 +638,11 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isLocalPinMode) "Mode Kasir PIN" else "Akun Google Terhubung",
+                            text = when {
+                                isLocalPinMode -> "Mode Kasir Offline (PIN)"
+                                isSharedMainStore -> "Kasir Utama (Cloud Multi-Device)"
+                                else -> "Akun Google Terhubung"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = SlateMuted
                         )

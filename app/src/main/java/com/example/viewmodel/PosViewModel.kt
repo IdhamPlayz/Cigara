@@ -7,6 +7,9 @@ import com.example.data.CigaraRepository
 import com.example.data.LocalPosRepository
 import com.example.data.NetworkMonitor
 import com.example.data.PosDataSource
+import com.example.model.AdminBranchAggregator
+import com.example.model.AdminBranchSnapshot
+import com.example.model.AdminMonitorRange
 import com.example.model.BestSellerEntry
 import com.example.model.CartItem
 import com.example.model.DailyChartPoint
@@ -16,6 +19,7 @@ import com.example.model.DiscountMode
 import com.example.model.ExpenseRecord
 import com.example.model.FinancialSummary
 import com.example.model.Formatters
+import com.example.model.MainCashierMember
 import com.example.model.MenuCategory
 import com.example.model.MenuItem
 import com.example.model.OrderType
@@ -90,7 +94,8 @@ class PosViewModel(
     val isAdminAccount: Boolean,
     private val networkMonitor: NetworkMonitor? = null,
     val isLocalPinMode: Boolean = false,
-    private val localStoreRepository: LocalPosRepository? = null
+    private val localStoreRepository: LocalPosRepository? = null,
+    val isSharedMainStore: Boolean = false
 ) : ViewModel() {
 
     private val adminRepository: CigaraRepository? = repository as? CigaraRepository
@@ -203,6 +208,28 @@ class PosViewModel(
 
     // --- Admin Multi-Tenant Management Streams ---
 
+    val isMainStoreCloudActive: StateFlow<Boolean> = if (isAdminAccount && adminRepository != null) {
+        adminRepository.observeMainStoreExists()
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+                initialValue = false
+            )
+    } else {
+        MutableStateFlow(false).asStateFlow()
+    }
+
+    val mainCashierMembersState: StateFlow<UiState<List<MainCashierMember>>> = if (isAdminAccount && adminRepository != null) {
+        FlowErrorState(
+            isMainStoreCloudActive.flatMapLatest { active ->
+                if (active) adminRepository.observeMainCashierMembers() else flowOf(emptyList())
+            },
+            "daftar Gmail kasir"
+        )
+    } else {
+        MutableStateFlow<UiState<List<MainCashierMember>>>(UiState.Success(emptyList())).asStateFlow()
+    }
+
     val tenantsState: StateFlow<UiState<List<TenantProfile>>> = if (isAdminAccount && adminRepository != null) {
         val mergedFlow = if (localStoreRepository != null) {
             combine(
@@ -211,10 +238,19 @@ class PosViewModel(
                     Log.w(TAG, "Error observing remote tenants; keeping local PIN store visible", error)
                     emit(emptyList())
                 },
-                localStoreRepository.observeTenantProfile()
-            ) { remote, localProfile ->
+                localStoreRepository.observeTenantProfile(),
+                isMainStoreCloudActive
+            ) { remote, localProfile, cloudActive ->
+                val remoteMain = remote.firstOrNull { it.userId == LocalPosRepository.LOCAL_CASHIER_ID }
                 val filteredRemote = remote.filterNot { it.userId == LocalPosRepository.LOCAL_CASHIER_ID }
-                (listOf(localProfile) + filteredRemote)
+                val mainEntry = if (cloudActive && remoteMain != null) {
+                    remoteMain.copy(
+                        ownerEmail = remoteMain.ownerEmail.ifBlank { "Kasir Utama (Cloud Multi-Device)" }
+                    )
+                } else {
+                    localProfile
+                }
+                (listOf(mainEntry) + filteredRemote)
                     .sortedByDescending { it.updatedAt?.toDate()?.time ?: 0L }
             }
         } else {
@@ -244,18 +280,19 @@ class PosViewModel(
     private val adminTargetUidFlow = selectedTenant.map { it?.userId ?: "" }
 
     private val rawAdminSubscription = if (isAdminAccount && adminRepository != null) {
-        adminTargetUidFlow.flatMapLatest { targetUid ->
-            when {
-                targetUid.isBlank() -> flowOf(null)
-                targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
-                    localStoreRepository.observeSubscription(targetUid)
-                else -> adminRepository.observeSubscription(targetUid).catch { error ->
-                    if (error is CancellationException) throw error
-                    Log.w(TAG, "Error observing admin target subscription", error)
-                    emit(null)
+        combine(adminTargetUidFlow, isMainStoreCloudActive) { uid, cloudActive -> uid to cloudActive }
+            .flatMapLatest { (targetUid, cloudActive) ->
+                when {
+                    targetUid.isBlank() -> flowOf(null)
+                    targetUid == LocalPosRepository.LOCAL_CASHIER_ID && !cloudActive && localStoreRepository != null ->
+                        localStoreRepository.observeSubscription(targetUid)
+                    else -> adminRepository.observeSubscription(targetUid).catch { error ->
+                        if (error is CancellationException) throw error
+                        Log.w(TAG, "Error observing admin target subscription", error)
+                        emit(null)
+                    }
                 }
             }
-        }
     } else {
         flowOf(null)
     }
@@ -271,14 +308,15 @@ class PosViewModel(
 
     val adminVouchersState: StateFlow<UiState<List<VoucherToken>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
-            adminTargetUidFlow.flatMapLatest { targetUid ->
-                when {
-                    targetUid.isBlank() -> flowOf(emptyList())
-                    targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
-                        localStoreRepository.observeVouchers()
-                    else -> adminRepository.observeVouchers(targetUid)
-                }
-            },
+            combine(adminTargetUidFlow, isMainStoreCloudActive) { uid, cloudActive -> uid to cloudActive }
+                .flatMapLatest { (targetUid, cloudActive) ->
+                    when {
+                        targetUid.isBlank() -> flowOf(emptyList())
+                        targetUid == LocalPosRepository.LOCAL_CASHIER_ID && !cloudActive && localStoreRepository != null ->
+                            localStoreRepository.observeVouchers()
+                        else -> adminRepository.observeVouchers(targetUid)
+                    }
+                },
             "voucher toko"
         )
     } else {
@@ -287,18 +325,92 @@ class PosViewModel(
 
     val adminPaymentsState: StateFlow<UiState<List<SubscriptionPayment>>> = if (isAdminAccount && adminRepository != null) {
         FlowErrorState(
-            adminTargetUidFlow.flatMapLatest { targetUid ->
-                when {
-                    targetUid.isBlank() -> flowOf(emptyList())
-                    targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null ->
-                        localStoreRepository.observeSubscriptionPayments()
-                    else -> adminRepository.observeSubscriptionPayments(targetUid)
-                }
-            },
+            combine(adminTargetUidFlow, isMainStoreCloudActive) { uid, cloudActive -> uid to cloudActive }
+                .flatMapLatest { (targetUid, cloudActive) ->
+                    when {
+                        targetUid.isBlank() -> flowOf(emptyList())
+                        targetUid == LocalPosRepository.LOCAL_CASHIER_ID && !cloudActive && localStoreRepository != null ->
+                            localStoreRepository.observeSubscriptionPayments()
+                        else -> adminRepository.observeSubscriptionPayments(targetUid)
+                    }
+                },
             "riwayat pembayaran"
         )
     } else {
         MutableStateFlow<UiState<List<SubscriptionPayment>>>(UiState.Success(emptyList())).asStateFlow()
+    }
+
+    private val _adminMonitorRange = MutableStateFlow(AdminMonitorRange.TODAY)
+    val adminMonitorRange: StateFlow<AdminMonitorRange> = _adminMonitorRange.asStateFlow()
+
+    fun setAdminMonitorRange(range: AdminMonitorRange) {
+        _adminMonitorRange.value = range
+    }
+
+    val adminBranchSnapshot: StateFlow<AdminBranchSnapshot> = if (isAdminAccount && adminRepository != null) {
+        combine(
+            combine(adminTargetUidFlow, isMainStoreCloudActive) { uid, cloudActive -> uid to cloudActive }
+                .flatMapLatest { (targetUid, cloudActive) ->
+                    if (targetUid.isBlank()) {
+                        flowOf(null)
+                    } else {
+                        val useLocal = targetUid == LocalPosRepository.LOCAL_CASHIER_ID && !cloudActive && localStoreRepository != null
+                        val menusFlow = if (useLocal) {
+                            localStoreRepository!!.observeMenus(targetUid)
+                        } else {
+                            adminRepository.observeMenus(targetUid)
+                        }.catch { err ->
+                            if (err is CancellationException) throw err
+                            Log.w(TAG, "Admin monitor menus error", err)
+                            emit(emptyList())
+                        }
+
+                        val txFlow = if (useLocal) {
+                            localStoreRepository!!.observeTransactionsWithMetadata(targetUid)
+                        } else {
+                            adminRepository.observeTransactionsWithMetadata(targetUid)
+                        }.map { it.transactions }.catch { err ->
+                            if (err is CancellationException) throw err
+                            Log.w(TAG, "Admin monitor tx error", err)
+                            emit(emptyList())
+                        }
+
+                        val expFlow = if (useLocal) {
+                            localStoreRepository!!.observeExpenses(targetUid)
+                        } else {
+                            adminRepository.observeExpenses(targetUid)
+                        }.catch { err ->
+                            if (err is CancellationException) throw err
+                            Log.w(TAG, "Admin monitor expenses error", err)
+                            emit(emptyList())
+                        }
+
+                        combine(menusFlow, txFlow, expFlow) { menus, txs, exps ->
+                            Triple(menus, txs, exps)
+                        }
+                    }
+                },
+            _adminMonitorRange,
+            _serverNowMs
+        ) { bundle, range, serverMs ->
+            if (bundle == null) {
+                AdminBranchSnapshot(isLoaded = false, range = range)
+            } else {
+                AdminBranchAggregator.buildSnapshot(
+                    menus = bundle.first,
+                    transactions = bundle.second,
+                    expenses = bundle.third,
+                    range = range,
+                    nowMs = serverMs ?: System.currentTimeMillis()
+                )
+            }
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+            initialValue = AdminBranchSnapshot(isLoaded = false)
+        )
+    } else {
+        MutableStateFlow(AdminBranchSnapshot(isLoaded = false)).asStateFlow()
     }
 
     private fun buildSummary(sub: SubscriptionStatus?, serverMs: Long?): SubscriptionUiSummary {
@@ -552,25 +664,7 @@ class PosViewModel(
     private fun loadAndMirrorLocalPinStore() {
         val localRepo = localStoreRepository ?: return
         viewModelScope.launch {
-            val existed = localRepo.hasPersistedStore()
             localRepo.ensureLoaded()
-            if (existed) {
-                mirrorLocalPinSnapshotIfOnline()
-            }
-        }
-    }
-
-    private suspend fun mirrorLocalPinSnapshotIfOnline() {
-        val localRepo = localStoreRepository ?: return
-        val remoteRepo = adminRepository ?: return
-        if (!isOnline.value) return
-        val snapshot = localRepo.snapshotForAdminSync().getOrNull() ?: return
-        remoteRepo.adminSyncLocalPinTenantSnapshot(
-            profile = snapshot.first,
-            settings = snapshot.second,
-            subscription = snapshot.third
-        ).onFailure { err ->
-            Log.w(TAG, "Best-effort mirror of local PIN store skipped", err)
         }
     }
 
@@ -1149,12 +1243,13 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
-                localStoreRepository.adminExtendDays(days).also {
-                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
-                }
+            val isMain = targetUid == LocalPosRepository.LOCAL_CASHIER_ID
+            val result = if (isMain && !isMainStoreCloudActive.value && localStoreRepository != null) {
+                localStoreRepository.adminExtendDays(days)
             } else {
-                repo.adminExtendDays(targetUid, days)
+                repo.adminExtendDays(targetUid, days).also {
+                    if (it.isSuccess && isMain) localStoreRepository?.adminExtendDays(days)
+                }
             }
             result
                 .onSuccess {
@@ -1171,12 +1266,13 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
-                localStoreRepository.adminSetExpiryTimestamp(expiryMs).also {
-                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
-                }
+            val isMain = targetUid == LocalPosRepository.LOCAL_CASHIER_ID
+            val result = if (isMain && !isMainStoreCloudActive.value && localStoreRepository != null) {
+                localStoreRepository.adminSetExpiryTimestamp(expiryMs)
             } else {
-                repo.adminSetExpiryTimestamp(targetUid, expiryMs)
+                repo.adminSetExpiryTimestamp(targetUid, expiryMs).also {
+                    if (it.isSuccess && isMain) localStoreRepository?.adminSetExpiryTimestamp(expiryMs)
+                }
             }
             result
                 .onSuccess {
@@ -1193,16 +1289,26 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
-                localStoreRepository.adminToggleLock(locked).also {
-                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
-                }
+            val isMain = targetUid == LocalPosRepository.LOCAL_CASHIER_ID
+            val result = if (isMain && !isMainStoreCloudActive.value && localStoreRepository != null) {
+                localStoreRepository.adminToggleLock(locked)
             } else {
-                repo.adminToggleLock(targetUid, locked)
+                repo.adminToggleLock(targetUid, locked).also {
+                    if (it.isSuccess && isMain) localStoreRepository?.adminToggleLock(locked)
+                }
             }
             result
                 .onSuccess {
-                    _statusMessage.value = if (locked) "Akses kasir dikunci paksa (Suspended)." else "Akses kasir dibuka kembali."
+                    _statusMessage.value = when {
+                        isMain && isMainStoreCloudActive.value && locked ->
+                            "Kasir Utama dikunci di SELURUH perangkat (Cloud & HP ini)."
+                        isMain && locked ->
+                            "Kasir PIN Lokal dikunci di HP ini. Aktifkan Cloud Multi-Device untuk mengunci HP lain."
+                        locked ->
+                            "Akses kasir cabang dikunci paksa (Suspended)."
+                        else ->
+                            "Akses kasir dibuka kembali."
+                    }
                     refreshServerClock()
                 }
                 .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal mengubah status kunci." }
@@ -1215,7 +1321,8 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
+            val isMain = targetUid == LocalPosRepository.LOCAL_CASHIER_ID
+            val result = if (isMain && !isMainStoreCloudActive.value && localStoreRepository != null) {
                 localStoreRepository.adminGenerateVoucher(customCode, durationDays)
             } else {
                 repo.adminGenerateVoucher(targetUid, customCode, durationDays)
@@ -1234,16 +1341,87 @@ class PosViewModel(
         val targetUid = resolveTargetUserId() ?: return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && localStoreRepository != null) {
-                localStoreRepository.adminUpdateBillingConfig(priceMonthly, priceQuarterly, whatsapp, bankInfo).also {
-                    if (it.isSuccess) mirrorLocalPinSnapshotIfOnline()
-                }
+            val isMain = targetUid == LocalPosRepository.LOCAL_CASHIER_ID
+            val result = if (isMain && !isMainStoreCloudActive.value && localStoreRepository != null) {
+                localStoreRepository.adminUpdateBillingConfig(priceMonthly, priceQuarterly, whatsapp, bankInfo)
             } else {
-                repo.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo)
+                repo.adminUpdateBillingConfig(targetUid, priceMonthly, priceQuarterly, whatsapp, bankInfo).also {
+                    if (it.isSuccess && isMain) {
+                        localStoreRepository?.adminUpdateBillingConfig(priceMonthly, priceQuarterly, whatsapp, bankInfo)
+                    }
+                }
             }
             result
                 .onSuccess { _statusMessage.value = "Konfigurasi harga & WA Admin diperbarui." }
                 .onFailure { _statusMessage.value = it.localizedMessage ?: "Gagal memperbarui konfigurasi." }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminActivateMainStoreCloud(
+        pinHash: String,
+        pinLength: Int,
+        pinEnabled: Boolean,
+        pinUpdatedAtMs: Long
+    ) {
+        val repo = adminRepository ?: return
+        val localRepo = localStoreRepository ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val snap = localRepo.snapshotForAdminSync().getOrNull()
+            if (snap == null) {
+                _statusMessage.value = "Gagal membaca data lokal Kasir Utama."
+                _isBusy.value = false
+                return@launch
+            }
+            val menus = localRepo.getLocalMenusSnapshot()
+            val txs = localRepo.getLocalTransactionsSnapshot()
+            val expenses = localRepo.getLocalExpensesSnapshot()
+            repo.adminEnsureMainStoreCloudSeeded(
+                settings = snap.second,
+                subscription = snap.third,
+                localMenus = menus,
+                localTransactions = txs,
+                localExpenses = expenses,
+                pinHash = pinHash,
+                pinLength = pinLength,
+                pinEnabled = pinEnabled,
+                pinUpdatedAtMs = pinUpdatedAtMs
+            ).onSuccess {
+                _statusMessage.value = "Cloud Kasir Utama aktif! Tambahkan Gmail kasir agar semua HP tersinkron."
+            }.onFailure { err ->
+                _statusMessage.value = err.localizedMessage ?: "Gagal mengaktifkan Cloud Kasir Utama."
+            }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminAddMainCashierEmail(email: String) {
+        val repo = adminRepository ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.adminAddMainCashierMember(email)
+                .onSuccess {
+                    _statusMessage.value = "Gmail '$email' ditambahkan ke Kasir Utama Multi-Device."
+                }
+                .onFailure { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Gagal menambahkan Gmail kasir."
+                }
+            _isBusy.value = false
+        }
+    }
+
+    fun adminRemoveMainCashierEmail(email: String) {
+        val repo = adminRepository ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.adminRemoveMainCashierMember(email)
+                .onSuccess {
+                    _statusMessage.value = "Akses '$email' dicabut dari Kasir Utama."
+                }
+                .onFailure { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Gagal menghapus Gmail kasir."
+                }
             _isBusy.value = false
         }
     }
@@ -1253,8 +1431,8 @@ class PosViewModel(
         viewModelScope.launch {
             _isBusy.value = true
             val tenants = (tenantsState.value as? UiState.Success)?.data.orEmpty()
-            val localMenus = localStoreRepository?.getLocalMenusSnapshot().orEmpty()
-            val localTxs = localStoreRepository?.getLocalTransactionsSnapshot().orEmpty()
+            val localMenus = if (!isMainStoreCloudActive.value) localStoreRepository?.getLocalMenusSnapshot().orEmpty() else emptyList()
+            val localTxs = if (!isMainStoreCloudActive.value) localStoreRepository?.getLocalTransactionsSnapshot().orEmpty() else emptyList()
             repo.exportAllDatabaseBackupCsv(
                 tenants = tenants,
                 fallbackStoreName = settingsState.value.storeName,
@@ -1271,6 +1449,70 @@ class PosViewModel(
 
     fun notifyBackupResult(message: String) {
         _statusMessage.value = message
+    }
+
+    fun restoreOpenBillCart(
+        label: String,
+        orderType: OrderType,
+        tableNumber: String,
+        discountMode: DiscountMode,
+        discountInput: String,
+        items: List<CartItem>
+    ) {
+        _orderType.value = orderType
+        _tableNumber.value = tableNumber
+        _discountMode.value = discountMode
+        _discountInput.value = discountInput
+        _cartItems.value = items
+        _statusMessage.value = "Open Bill '$label' dimuat ke keranjang."
+    }
+
+    fun syncCashierPinToCloud(
+        pinHash: String,
+        pinLength: Int,
+        pinEnabled: Boolean,
+        updatedAtMs: Long
+    ) {
+        val repo = adminRepository ?: return
+        if (isLocalPinMode || isAdminAccount) return
+        viewModelScope.launch {
+            repo.syncCashierPinConfig(
+                userId = currentUserId,
+                pinHash = pinHash,
+                pinLength = pinLength,
+                pinEnabled = pinEnabled,
+                updatedAtMs = updatedAtMs
+            ).onFailure { err ->
+                Log.w(TAG, "Failed to sync cashier PIN config to cloud", err)
+            }
+        }
+    }
+
+    fun adminResetSelectedTenantPin(newPin: String) {
+        val repo = adminRepository ?: return
+        val targetUid = resolveTargetUserId() ?: return
+        if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID && !isMainStoreCloudActive.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.adminResetStoreCashierPin(targetUid, newPin)
+                .onSuccess {
+                    val scopeLabel = if (targetUid == LocalPosRepository.LOCAL_CASHIER_ID) {
+                        "Kasir Utama (seluruh perangkat)"
+                    } else {
+                        "kasir cabang"
+                    }
+                    val label = if (newPin == com.example.data.PinPreferencesManager.DEFAULT_PIN) {
+                        "PIN $scopeLabel berhasil direset ke 1234 (tersinkron ke semua perangkat)."
+                    } else {
+                        "PIN $scopeLabel berhasil diperbarui (tersinkron ke semua perangkat)."
+                    }
+                    _statusMessage.value = label
+                }
+                .onFailure { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Gagal mereset PIN kasir."
+                }
+            _isBusy.value = false
+        }
     }
 
     private fun computePeriodBounds(

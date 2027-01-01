@@ -22,8 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.AdminPanelSettings
-import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +59,7 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.data.LocalPosRepository
 import com.example.data.PinConfig
 import com.example.data.PinPreferencesManager
 import com.example.ui.theme.BorderOutline
@@ -95,8 +95,17 @@ fun AuthScreen(
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val pinManager = remember(context) { PinPreferencesManager(context) }
+    val localRepo = remember(context) { LocalPosRepository.getInstance(context) }
+    val localSub by localRepo.observeSubscription(LocalPosRepository.LOCAL_CASHIER_ID)
+        .collectAsStateWithLifecycle(initialValue = null)
+    val isLocalPinLocked = localSub?.locked == true
     val pinConfig by pinManager.observeCashierPinConfig()
         .collectAsStateWithLifecycle(initialValue = PinConfig(isLoaded = false))
+
+    androidx.compose.runtime.LaunchedEffect(localRepo) {
+        localRepo.ensureLoaded()
+        localRepo.probeServerTime(LocalPosRepository.LOCAL_CASHIER_ID, isOnline = true)
+    }
 
     var isAdminLoading by remember { mutableStateOf(false) }
     var adminErrorMessage by remember { mutableStateOf<String?>(null) }
@@ -185,11 +194,6 @@ fun AuthScreen(
                             color = MaterialTheme.colorScheme.tertiary,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(
-                            text = "Masuk Kasir dengan PIN • Admin via Google",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SlateMuted
-                        )
                     }
                 }
 
@@ -202,11 +206,31 @@ fun AuthScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "Masuk Dashboard Kasir",
+                        text = "Masuk Kasir",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = ForestGreenDark
                     )
+
+                    if (isLocalPinLocked) {
+                        Surface(
+                            color = DangerRedSoft,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, DangerRed.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("auth_local_locked_banner")
+                        ) {
+                            Text(
+                                text = "Kasir sedang DIKUNCI oleh Admin.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = DangerRed,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
 
                     if (!pinConfig.isLoaded) {
                         CircularProgressIndicator(
@@ -243,27 +267,11 @@ fun AuthScreen(
                         }
                     } else {
                         Text(
-                            text = "Masukkan ${pinConfig.pinLength} digit PIN untuk langsung buka kasir",
+                            text = "Masukkan ${pinConfig.pinLength} digit PIN",
                             style = MaterialTheme.typography.bodySmall,
                             color = SlateDark,
                             textAlign = TextAlign.Center
                         )
-
-                        if (pinConfig.isDefaultPin) {
-                            Surface(
-                                color = RosePinkSoft,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, RosePink.copy(alpha = 0.6f))
-                            ) {
-                                Text(
-                                    text = "PIN awal: 1234 • Dapat diubah di Pengaturan",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = SlateDark,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
 
                         PinDotsIndicator(
                             pinLength = pinConfig.pinLength,
@@ -313,23 +321,10 @@ fun AuthScreen(
                     }
                 }
 
-                // Separated Admin Login section via Google
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                ) {
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderOutline)
-                    Text(
-                        text = "khusus login admin",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SlateMuted,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = BorderOutline)
-                }
+                HorizontalDivider(
+                    color = BorderOutline,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
 
                 if (adminErrorMessage != null) {
                     Surface(
@@ -384,49 +379,27 @@ fun AuthScreen(
                         )
                         Spacer(modifier = Modifier.size(10.dp))
                         Text(
-                            text = "Memverifikasi Akun Admin...",
+                            text = "Memverifikasi...",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                     } else {
                         Icon(
-                            imageVector = Icons.Rounded.AdminPanelSettings,
+                            imageVector = Icons.Rounded.AccountCircle,
                             contentDescription = null,
                             tint = ForestGreen,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.size(10.dp))
                         Text(
-                            text = "Login Admin (Google)",
+                            text = "Login Gmail / Google",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
-
-                RowWithSecurityBadge()
             }
         }
-    }
-}
-
-@Composable
-private fun RowWithSecurityBadge() {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Lock,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(14.dp)
-        )
-        Text(
-            text = "PIN kasir terpisah • Akun Google khusus panel Admin",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 

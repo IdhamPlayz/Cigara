@@ -197,22 +197,6 @@ fun PinLockScreen(
                     )
                 }
 
-                if (pinConfig.isDefaultPin) {
-                    Surface(
-                        color = RosePinkSoft,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, RosePink.copy(alpha = 0.6f))
-                    ) {
-                        Text(
-                            text = "PIN awal: 1234 • Dapat diubah di Pengaturan",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SlateDark,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                        )
-                    }
-                }
-
                 // PIN Dots Indicator
                 PinDotsIndicator(
                     pinLength = pinConfig.pinLength,
@@ -281,10 +265,10 @@ fun PinLockScreen(
     if (showSwitchAccountDialog) {
         AlertDialog(
             onDismissRequest = { showSwitchAccountDialog = false },
-            title = { Text("Reset PIN & Keluar Akun?", color = ForestGreen) },
+            title = { Text("Keluar dari Akun Google?", color = ForestGreen) },
             text = {
                 Text(
-                    "Aplikasi akan keluar dari akun Google saat ini dan mengatur ulang PIN perangkat ke default (1234) setelah Anda masuk kembali."
+                    "Aplikasi akan keluar dari akun Google saat ini dan menghapus cache PIN di perangkat ini. PIN Cloud tetap aman—hubungi Admin jika lupa PIN."
                 )
             },
             confirmButton = {
@@ -296,7 +280,7 @@ fun PinLockScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = PureWhite),
                     modifier = Modifier.testTag("confirm_reset_pin_signout")
                 ) {
-                    Text("Keluar & Reset PIN")
+                    Text("Keluar Akun")
                 }
             },
             dismissButton = {

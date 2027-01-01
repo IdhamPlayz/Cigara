@@ -1,0 +1,8 @@
+{
+  "name": "Cigara POS",
+  "description": "Point of Sale, menu management, split bill, financial reports, and subscription licensing app for Cigara Coffee and Eatery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

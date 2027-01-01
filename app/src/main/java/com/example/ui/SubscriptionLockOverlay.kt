@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -122,6 +123,10 @@ fun SubscriptionLockOverlay(
         3 -> subscription.priceQuarterly
         12 -> priceYearly
         else -> subscription.priceMonthly
+    }
+
+    if (!isDismissible) {
+        BackHandler(enabled = true) { /* Hard lock cannot be dismissed with system back button */ }
     }
 
     Box(

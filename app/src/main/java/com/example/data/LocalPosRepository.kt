@@ -41,6 +41,15 @@ class LocalPosRepository(context: Context) : PosDataSource {
     companion object {
         const val LOCAL_CASHIER_ID = "local_pin_cashier"
         private const val FILE_NAME = "cigara_local_pos_v1.json"
+
+        @Volatile
+        private var INSTANCE: LocalPosRepository? = null
+
+        fun getInstance(context: Context): LocalPosRepository {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: LocalPosRepository(context.applicationContext).also { INSTANCE = it }
+            }
+        }
     }
 
     private val storageFile = File(context.applicationContext.filesDir, FILE_NAME)
@@ -57,6 +66,9 @@ class LocalPosRepository(context: Context) : PosDataSource {
 
     @Volatile
     private var loaded = false
+
+    @Volatile
+    private var lastLoadedModifiedMs: Long = 0L
 
     fun observeTenantProfile(): Flow<TenantProfile> = combine(
         settingsFlow,
@@ -132,6 +144,13 @@ class LocalPosRepository(context: Context) : PosDataSource {
         mutex.withLock {
             ensureLoadedLocked()
             transactionsFlow.value
+        }
+    }
+
+    suspend fun getLocalExpensesSnapshot(): List<ExpenseRecord> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ensureLoadedLocked()
+            expensesFlow.value
         }
     }
 
@@ -293,14 +312,21 @@ class LocalPosRepository(context: Context) : PosDataSource {
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             mutex.withLock {
-                ensureLoadedLocked()
+                ensureLoadedLocked(forceReloadIfDiskChanged = true)
             }
             System.currentTimeMillis()
         }
     }
 
     override suspend fun probeServerTime(userId: String, isOnline: Boolean): Result<Long> =
-        Result.success(System.currentTimeMillis())
+        withContext(Dispatchers.IO) {
+            runCatching {
+                mutex.withLock {
+                    ensureLoadedLocked(forceReloadIfDiskChanged = true)
+                }
+                System.currentTimeMillis()
+            }
+        }
 
     override suspend fun checkoutOrder(
         userId: String,
@@ -713,18 +739,23 @@ class LocalPosRepository(context: Context) : PosDataSource {
         )
     }
 
-    private fun ensureLoadedLocked() {
-        if (loaded) return
+    private fun ensureLoadedLocked(forceReloadIfDiskChanged: Boolean = false) {
+        val currentModMs = if (storageFile.exists()) storageFile.lastModified() else 0L
+        if (loaded && (!forceReloadIfDiskChanged || currentModMs <= lastLoadedModifiedMs)) return
         if (storageFile.exists()) {
             val parsed = runCatching { readFromDisk() }.getOrDefault(false)
             if (parsed) {
                 loaded = true
+                lastLoadedModifiedMs = storageFile.lastModified()
                 return
             }
         }
-        seedDefaultsLocked()
-        persistLocked()
-        loaded = true
+        if (!loaded) {
+            seedDefaultsLocked()
+            persistLocked()
+            loaded = true
+            lastLoadedModifiedMs = storageFile.lastModified()
+        }
     }
 
     private fun seedDefaultsLocked() {
@@ -971,6 +1002,7 @@ class LocalPosRepository(context: Context) : PosDataSource {
             storageFile.writeText(root.toString(), Charsets.UTF_8)
             tempFile.delete()
         }
+        lastLoadedModifiedMs = storageFile.lastModified()
     }
 
     private fun readFromDisk(): Boolean {
