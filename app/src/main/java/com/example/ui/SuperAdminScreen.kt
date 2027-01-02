@@ -138,7 +138,8 @@ fun AdminDashboardScreen(
     mainCashierMembersState: UiState<List<MainCashierMember>> = UiState.Success(emptyList()),
     onActivateMainStoreCloud: () -> Unit = {},
     onAddMainCashierEmail: (String) -> Unit = {},
-    onRemoveMainCashierEmail: (String) -> Unit = {}
+    onRemoveMainCashierEmail: (String) -> Unit = {},
+    onDeleteTenant: (userId: String, storeName: String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -177,6 +178,7 @@ fun AdminDashboardScreen(
     val selectedUid = selectedTenant?.userId.orEmpty()
     var showDatePicker by remember { mutableStateOf(false) }
     var showResetPinDialog by remember { mutableStateOf(false) }
+    var tenantPendingDelete by remember { mutableStateOf<TenantProfile?>(null) }
     var customNewPin by remember { mutableStateOf("") }
     var customPinError by remember { mutableStateOf<String?>(null) }
     var customVoucherCode by remember { mutableStateOf("") }
@@ -499,12 +501,30 @@ fun AdminDashboardScreen(
                                                         overflow = TextOverflow.Ellipsis
                                                     )
                                                 }
-                                                if (isSelected) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.CheckCircle,
-                                                        contentDescription = "Terpilih",
-                                                        tint = ForestGreen
-                                                    )
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    if (isSelected) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.CheckCircle,
+                                                            contentDescription = "Terpilih",
+                                                            tint = ForestGreen
+                                                        )
+                                                    }
+                                                    if (!isSelfAdmin && !isLocalPin) {
+                                                        IconButton(
+                                                            onClick = { tenantPendingDelete = tenant },
+                                                            enabled = !isBusy,
+                                                            modifier = Modifier.testTag("delete_tenant_button_${tenant.userId}")
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.Delete,
+                                                                contentDescription = "Hapus toko klien ${tenant.storeName}",
+                                                                tint = DangerRed
+                                                            )
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1184,6 +1204,65 @@ fun AdminDashboardScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showResetPinDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
+    }
+
+    tenantPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { tenantPendingDelete = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.Delete,
+                    contentDescription = null,
+                    tint = DangerRed
+                )
+            },
+            title = {
+                Text(
+                    text = "Hapus Toko Klien?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = DangerRed,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = target.storeName.ifBlank { "Toko Cigara POS" },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = SlateDark
+                    )
+                    Text(
+                        text = target.ownerEmail.ifBlank { "UID: ${target.userId}" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateMuted
+                    )
+                    Text(
+                        text = "Seluruh data cabang ini (menu, transaksi, pengeluaran, voucher, dan pengaturan) akan dihapus permanen agar daftar klien tetap bersih.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateDark
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        tenantPendingDelete = null
+                        onDeleteTenant(target.userId, target.storeName.ifBlank { "Toko Cigara POS" })
+                    },
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = DangerRed, contentColor = PureWhite),
+                    modifier = Modifier.testTag("admin_confirm_delete_tenant_button")
+                ) {
+                    Text("Hapus Permanen", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { tenantPendingDelete = null }) {
                     Text("Batal")
                 }
             }

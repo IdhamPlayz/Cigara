@@ -185,7 +185,7 @@ service cloud.firestore {
                          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['ownerEmail', 'storeName', 'updatedAt'])) ||
                          (isAuthorizedStoreMember(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'updatedAt']))
                        );
-      allow delete: if false;
+      allow delete: if isAdmin() && !isMainStoreId(userId) && isValidId(userId);
     }
 
     match /users/{userId}/members/{memberId} {
@@ -237,7 +237,7 @@ service cloud.firestore {
                           incoming().diff(existing()).affectedKeys().hasOnly(['planName', 'locked', 'expiredAt', 'lastServerSyncAt', 'updatedAt', 'lastVoucherCode']) &&
                           isValidVoucherRedemption(userId, existing(), incoming()))
                        );
-      allow delete: if false;
+      allow delete: if isAdmin() && !isMainStoreId(userId) && isValidId(subId);
     }
 
     match /users/{userId}/settings/{settingId} {
@@ -257,7 +257,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['storeName', 'storeAddress', 'storePhone', 'cashierName', 'receiptFooter', 'taxEnabled', 'taxPercent', 'superAdminPin', 'cashierPinHash', 'cashierPinLength', 'cashierPinEnabled', 'cashierPinUpdatedAtMs', 'qrisImageBase64', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isAdmin() && !isMainStoreId(userId) && isValidId(settingId);
     }
 
     match /users/{userId}/menus/{menuId} {
@@ -277,7 +277,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'costPrice', 'sellingPrice', 'stock', 'imageUri', 'available', 'updatedAt']);
-      allow delete: if isStoreOperator(userId) && isValidId(menuId);
+      allow delete: if (isStoreOperator(userId) || isAdmin()) && isValidId(menuId);
     }
 
     match /users/{userId}/transactions/{transactionId} {
@@ -291,7 +291,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['userId', 'receiptNumber', 'cashierName', 'orderType', 'tableNumber', 'paymentMethod', 'items', 'subtotal', 'discountAmount', 'discountLabel', 'taxAmount', 'totalAmount', 'totalCost', 'cashReceived', 'changeAmount', 'createdAt']) &&
                        incoming().createdAt is timestamp && incoming().createdAt <= request.time;
       allow update: if false;
-      allow delete: if isStoreOperator(userId) && isValidId(transactionId);
+      allow delete: if (isStoreOperator(userId) || isAdmin()) && isValidId(transactionId);
     }
 
     match /users/{userId}/expenses/{expenseId} {
@@ -311,7 +311,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'amount', 'notes', 'updatedAt']);
-      allow delete: if isStoreOperator(userId) && isValidId(expenseId);
+      allow delete: if (isStoreOperator(userId) || isAdmin()) && isValidId(expenseId);
     }
 
     match /users/{userId}/vouchers/{voucherCode} {
@@ -376,7 +376,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isAdmin() && !isMainStoreId(userId) && isValidId(paymentId);
     }
   }
 }

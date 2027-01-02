@@ -184,9 +184,12 @@ fun CigaraAppRoot(auth: FirebaseAuth = Firebase.auth) {
                 isPinCashierUnlocked = false
                 if (!isAdminEmail) {
                     isCheckingMainAccess = true
-                    isSharedMainMember = CigaraRepository(FirestoreProvider.getDatabase(context))
-                        .isAuthorizedMainCashier(user.email)
-                    isCheckingMainAccess = false
+                    CigaraRepository(FirestoreProvider.getDatabase(context))
+                        .observeIsAuthorizedMainCashier(user.email)
+                        .collect { authorized ->
+                            isSharedMainMember = authorized
+                            isCheckingMainAccess = false
+                        }
                 } else {
                     isSharedMainMember = false
                     isCheckingMainAccess = false
@@ -581,7 +584,8 @@ private fun CigaraAuthenticatedShell(
                         }
                     },
                     onAddMainCashierEmail = viewModel::adminAddMainCashierEmail,
-                    onRemoveMainCashierEmail = viewModel::adminRemoveMainCashierEmail
+                    onRemoveMainCashierEmail = viewModel::adminRemoveMainCashierEmail,
+                    onDeleteTenant = viewModel::adminDeleteTenant
                 )
             }
         }

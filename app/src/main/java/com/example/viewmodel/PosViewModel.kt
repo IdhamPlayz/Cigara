@@ -1444,6 +1444,24 @@ class PosViewModel(
         }
     }
 
+    fun adminDeleteTenant(targetUserId: String, storeName: String) {
+        val repo = adminRepository ?: return
+        viewModelScope.launch {
+            _isBusy.value = true
+            repo.adminDeleteTenantStore(targetUserId)
+                .onSuccess {
+                    if (_selectedTenantId.value == targetUserId) {
+                        _selectedTenantId.value = null
+                    }
+                    _statusMessage.value = "Toko '$storeName' berhasil dihapus dari daftar klien."
+                }
+                .onFailure { err ->
+                    _statusMessage.value = err.localizedMessage ?: "Gagal menghapus toko klien."
+                }
+            _isBusy.value = false
+        }
+    }
+
     fun exportDatabaseBackup(onReady: (DatabaseBackupResult) -> Unit) {
         val repo = adminRepository ?: return
         viewModelScope.launch {

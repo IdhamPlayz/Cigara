@@ -134,6 +134,40 @@ class CigaraRepository(
         }
     }
 
+    fun observeIsAuthorizedMainCashier(email: String?): Flow<Boolean> = flow {
+        val cleanEmail = email?.trim()?.lowercase(Locale.US).orEmpty()
+        if (cleanEmail.isBlank() || isAdminEmail(cleanEmail)) {
+            emit(false)
+            return@flow
+        }
+        val uid = auth.currentUser?.uid
+        if (uid.isNullOrBlank()) {
+            emit(false)
+            return@flow
+        }
+        // Check fresh server state first so newly added Gmail accounts join Kasir Utama immediately.
+        var lastKnown = isAuthorizedMainCashier(cleanEmail)
+        emit(lastKnown)
+
+        val memberKey = hashEmailKey(cleanEmail)
+        val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
+            .collection("members")
+            .document(memberKey)
+        emitAll(
+            docRef.snapshots()
+                .map { snap ->
+                    val authorized = snap.exists() && snap.getString("email")?.lowercase(Locale.US) == cleanEmail
+                    lastKnown = authorized
+                    authorized
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w("CigaraRepository", "Live main cashier membership stream paused", error)
+                    emit(lastKnown)
+                }
+        )
+    }
+
     fun observeMainStoreExists(): Flow<Boolean> = flow {
         val uid = requireUserId()
         requireAdmin()
@@ -2239,6 +2273,48 @@ class CigaraRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, memberRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun adminDeleteTenantStore(targetUserId: String): Result<Unit> {
+        val tenantRef = userRoot(targetUserId)
+        return try {
+            val adminUid = requireUserId()
+            requireAdmin()
+            require(targetUserId.isNotBlank()) { "Toko klien tidak valid." }
+            require(targetUserId != LocalPosRepository.LOCAL_CASHIER_ID) {
+                "Toko Kasir Utama tidak boleh dihapus."
+            }
+            require(targetUserId != adminUid) {
+                "Akun Admin sendiri tidak boleh dihapus."
+            }
+
+            val subCollections = listOf(
+                "menus",
+                "transactions",
+                "expenses",
+                "vouchers",
+                "subscription_payments",
+                "settings",
+                "subscription"
+            )
+            for (colName in subCollections) {
+                val colRef = tenantRef.collection(colName)
+                while (true) {
+                    val snap = colRef.limit(350).get(Source.SERVER).await()
+                    if (snap.isEmpty) break
+                    val batch = db.batch()
+                    snap.documents.forEach { doc -> batch.delete(doc.reference) }
+                    batch.commit().await()
+                }
+            }
+            tenantRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, tenantRef.path)
             Result.failure(e)
         }
     }
