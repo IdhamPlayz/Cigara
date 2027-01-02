@@ -174,13 +174,17 @@ class PinPreferencesManager(context: Context) {
         remoteEnabled: Boolean,
         remoteUpdatedAtMs: Long
     ): Boolean {
-        if (remoteUpdatedAtMs <= 0L) return false
         val cleanHash = remoteHash.trim().lowercase()
         val hasValidHash = cleanHash.length == 64 && cleanHash.all { it in '0'..'9' || it in 'a'..'f' }
         val prefs = appContext.pinDataStore.data.first()
+        val localHasHash = prefs[hashKey(userId)] != null
         val localUpdatedAtMs = prefs[updatedAtKey(userId)] ?: 0L
-        if (remoteUpdatedAtMs <= localUpdatedAtMs) return false
+        val shouldSeedMissingLocalHash = !localHasHash && hasValidHash
+        if (!shouldSeedMissingLocalHash && (remoteUpdatedAtMs <= 0L || remoteUpdatedAtMs <= localUpdatedAtMs)) {
+            return false
+        }
         val safeLength = remoteLength.coerceIn(MIN_PIN_LENGTH, MAX_PIN_LENGTH)
+        val effectiveUpdatedAt = maxOf(remoteUpdatedAtMs, localUpdatedAtMs, if (shouldSeedMissingLocalHash) 1L else 0L)
         appContext.pinDataStore.edit { editPrefs ->
             if (hasValidHash) {
                 editPrefs[hashKey(userId)] = cleanHash
@@ -188,7 +192,7 @@ class PinPreferencesManager(context: Context) {
                 editPrefs[customizedKey(userId)] = cleanHash != computePinHash(userId, DEFAULT_PIN)
             }
             editPrefs[enabledKey(userId)] = remoteEnabled
-            editPrefs[updatedAtKey(userId)] = remoteUpdatedAtMs
+            editPrefs[updatedAtKey(userId)] = effectiveUpdatedAt
         }
         return true
     }

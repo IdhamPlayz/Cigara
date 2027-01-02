@@ -398,7 +398,7 @@ private fun CigaraAuthenticatedShell(
         settings.cashierPinEnabled,
         settings.cashierPinUpdatedAtMs
     ) {
-        if (!isLocalPinMode && !isAdmin && settings.cashierPinUpdatedAtMs > 0L) {
+        if (!isLocalPinMode && !isAdmin && (settings.cashierPinUpdatedAtMs > 0L || settings.cashierPinHash.length == 64)) {
             val applied = pinManager.applyRemotePinIfNewer(
                 userId = pinScopeId,
                 remoteHash = settings.cashierPinHash,

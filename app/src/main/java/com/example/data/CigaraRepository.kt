@@ -112,23 +112,36 @@ class CigaraRepository(
     suspend fun isAuthorizedMainCashier(email: String?): Boolean {
         val cleanEmail = email?.trim()?.lowercase(Locale.US).orEmpty()
         if (cleanEmail.isBlank() || isAdminEmail(cleanEmail)) return false
+        val memberKey = hashEmailKey(cleanEmail)
+        val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
+            .collection("members")
+            .document(memberKey)
         return try {
             requireUserId()
-            val memberKey = hashEmailKey(cleanEmail)
-            val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
-                .collection("members")
-                .document(memberKey)
+            // Ensure Firebase Auth token is loaded before evaluating email_verified rules
+            runCatching { auth.currentUser?.getIdToken(false)?.await() }
             val snap = try {
-                docRef.get(Source.SERVER).await()
+                withTimeout(SERVER_PROBE_TIMEOUT_MS + 1_500L) {
+                    docRef.get(Source.SERVER).await()
+                }
             } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                docRef.get(Source.CACHE).await()
+                if (e is TimeoutCancellationException) {
+                    docRef.get(Source.CACHE).await()
+                } else {
+                    throw e
+                }
+            } catch (serverErr: Exception) {
+                if (isOfflineException(serverErr)) {
+                    docRef.get(Source.CACHE).await()
+                } else {
+                    throw serverErr
+                }
             }
-            snap.exists() && snap.getString("email")?.lowercase(Locale.US) == cleanEmail
+            snap.exists() && snap.getString("email")?.trim()?.lowercase(Locale.US) == cleanEmail
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path)
             Log.w("CigaraRepository", "Main cashier membership check failed (defaulting to branch store)", e)
             false
         }
@@ -145,27 +158,37 @@ class CigaraRepository(
             emit(false)
             return@flow
         }
-        // Check fresh server state first so newly added Gmail accounts join Kasir Utama immediately.
-        var lastKnown = isAuthorizedMainCashier(cleanEmail)
-        emit(lastKnown)
-
         val memberKey = hashEmailKey(cleanEmail)
         val docRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID)
             .collection("members")
             .document(memberKey)
-        emitAll(
-            docRef.snapshots()
-                .map { snap ->
-                    val authorized = snap.exists() && snap.getString("email")?.lowercase(Locale.US) == cleanEmail
-                    lastKnown = authorized
-                    authorized
+
+        // Check fresh server state first so newly added Gmail accounts join Kasir Utama immediately.
+        var lastKnown = isAuthorizedMainCashier(cleanEmail)
+        emit(lastKnown)
+
+        while (true) {
+            var shouldRetry = false
+            try {
+                docRef.snapshots().collect { snap ->
+                    val authorized = snap.exists() &&
+                        snap.getString("email")?.trim()?.lowercase(Locale.US) == cleanEmail
+                    if (authorized != lastKnown) {
+                        lastKnown = authorized
+                        emit(authorized)
+                    }
                 }
-                .catch { error ->
-                    if (error is CancellationException) throw error
-                    Log.w("CigaraRepository", "Live main cashier membership stream paused", error)
-                    emit(lastKnown)
-                }
-        )
+                break
+            } catch (e: CancellationException) {
+                throw e
+            } catch (error: Exception) {
+                Log.w("CigaraRepository", "Live main cashier membership stream paused; retrying", error)
+                handleFirestoreError(error, OperationType.GET, docRef.path)
+                shouldRetry = true
+            }
+            if (!shouldRetry) break
+            kotlinx.coroutines.delay(3_000L)
+        }
     }
 
     fun observeMainStoreExists(): Flow<Boolean> = flow {
@@ -188,9 +211,10 @@ class CigaraRepository(
         requireAdmin()
         val colRef = userRoot(LocalPosRepository.LOCAL_CASHIER_ID).collection("members")
         emitAll(
-            colRef.orderBy("createdAt", Query.Direction.DESCENDING).snapshots()
+            colRef.snapshots()
                 .map { snap ->
                     snap.toObjects(MainCashierMember::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
                 }
                 .catch { error -> handleStreamError(error, OperationType.LIST, colRef.path, uid) }
         )
@@ -315,7 +339,7 @@ class CigaraRepository(
             .firstOrNull()
         if (firestoreError == null && error is CancellationException) throw error
         val exceptionToLog = firestoreError ?: (error as? Exception)
-        if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
+        if (exceptionToLog != null && (auth.currentUser?.uid == expectedUid || expectedUid == LocalPosRepository.LOCAL_CASHIER_ID)) {
             handleFirestoreError(exceptionToLog, op, path)
         }
         throw error
@@ -545,6 +569,12 @@ class CigaraRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             settingsRef.set(defaultSettings).await()
+        }
+        val isSharedMain = uid == LocalPosRepository.LOCAL_CASHIER_ID
+        if (isSharedMain) {
+            return Result.failure(
+                IllegalStateException("Kasir Utama Cloud belum aktif atau lisensi belum disiapkan Admin.")
+            )
         }
         val freshSettings = settingsRef.get(Source.SERVER).await()
         val resolvedStoreName = freshSettings.getString("storeName")
@@ -1577,12 +1607,16 @@ class CigaraRepository(
             require(cleanHash.length == 64 && cleanHash.all { it in '0'..'9' || it in 'a'..'f' }) {
                 "Format hash PIN tidak valid."
             }
+            val existingUpdatedAtMs = runCatching {
+                docRef.get(Source.SERVER).await().getLong("cashierPinUpdatedAtMs") ?: 0L
+            }.getOrDefault(0L)
+            val effectiveUpdatedAtMs = maxOf(updatedAtMs.coerceAtLeast(0L), existingUpdatedAtMs + 1L)
             docRef.update(
                 mapOf(
                     "cashierPinHash" to cleanHash,
                     "cashierPinLength" to pinLength.coerceIn(PinPreferencesManager.MIN_PIN_LENGTH, PinPreferencesManager.MAX_PIN_LENGTH),
                     "cashierPinEnabled" to pinEnabled,
-                    "cashierPinUpdatedAtMs" to updatedAtMs.coerceAtLeast(0L),
+                    "cashierPinUpdatedAtMs" to effectiveUpdatedAtMs,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -2222,6 +2256,7 @@ class CigaraRepository(
                 throw IllegalStateException("Aktifkan Cloud Kasir Utama terlebih dahulu.")
             }
 
+            val memberSnap = memberRef.get(Source.SERVER).await()
             val batch = db.batch()
             batch.update(
                 tenantRef,
@@ -2230,15 +2265,18 @@ class CigaraRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.set(
-                memberRef,
-                mapOf(
-                    "userId" to targetId,
-                    "email" to cleanEmail,
-                    "memberId" to memberKey,
-                    "createdAt" to FieldValue.serverTimestamp()
+            // Members collection disallows updates by rule; only create when missing so re-adding safely repairs authorizedEmails.
+            if (!memberSnap.exists()) {
+                batch.set(
+                    memberRef,
+                    mapOf(
+                        "userId" to targetId,
+                        "email" to cleanEmail,
+                        "memberId" to memberKey,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            )
+            }
             batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {

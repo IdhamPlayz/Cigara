@@ -137,7 +137,7 @@ fun AdminDashboardScreen(
     isMainStoreCloudActive: Boolean = false,
     mainCashierMembersState: UiState<List<MainCashierMember>> = UiState.Success(emptyList()),
     onActivateMainStoreCloud: () -> Unit = {},
-    onAddMainCashierEmail: (String) -> Unit = {},
+    onAddMainCashierEmail: (String, () -> Unit) -> Unit = { _, _ -> },
     onRemoveMainCashierEmail: (String) -> Unit = {},
     onDeleteTenant: (userId: String, storeName: String) -> Unit = { _, _ -> }
 ) {
@@ -634,9 +634,11 @@ fun AdminDashboardScreen(
                                     )
                                     Button(
                                         onClick = {
-                                            if (newCashierEmail.isNotBlank()) {
-                                                onAddMainCashierEmail(newCashierEmail)
-                                                newCashierEmail = ""
+                                            val candidate = newCashierEmail.trim()
+                                            if (candidate.isNotBlank()) {
+                                                onAddMainCashierEmail(candidate) {
+                                                    newCashierEmail = ""
+                                                }
                                             }
                                         },
                                         enabled = !isBusy && newCashierEmail.contains('@'),
@@ -649,21 +651,49 @@ fun AdminDashboardScreen(
                                     }
                                 }
 
-                                val memberList = (mainCashierMembersState as? UiState.Success)?.data.orEmpty()
-                                if (memberList.isEmpty()) {
-                                    Surface(
-                                        color = SoftSurface,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(
-                                            text = "Belum ada Gmail kasir terdaftar. Tambahkan Gmail untuk menyinkronkan HP lain ke Kasir Utama.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = SlateMuted,
-                                            modifier = Modifier.padding(10.dp)
-                                        )
+                                when (mainCashierMembersState) {
+                                    is UiState.Loading -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                            horizontalArrangement = Arrangement.Center
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = ForestGreen,
+                                                modifier = Modifier.size(22.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        }
                                     }
-                                } else {
+                                    is UiState.Error -> {
+                                        Surface(
+                                            color = DangerRedSoft,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = "Gagal memuat daftar Gmail kasir: ${mainCashierMembersState.message}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = DangerRed,
+                                                modifier = Modifier.padding(10.dp)
+                                            )
+                                        }
+                                    }
+                                    is UiState.Success -> {
+                                        val memberList = mainCashierMembersState.data
+                                        if (memberList.isEmpty()) {
+                                            Surface(
+                                                color = SoftSurface,
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = "Belum ada Gmail kasir terdaftar. Tambahkan Gmail untuk menyinkronkan HP lain ke Kasir Utama.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = SlateMuted,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+                                        } else {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         memberList.forEach { member ->
                                             Surface(
@@ -698,6 +728,8 @@ fun AdminDashboardScreen(
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
                                         }
                                     }
                                 }

@@ -188,6 +188,7 @@ class PosViewModel(
         .catch { error ->
             if (error is CancellationException) throw error
             Log.w(TAG, "Error observing subscription", error)
+            _statusMessage.value = error.localizedMessage ?: "Gagal memuat lisensi server."
             emit(null)
         }
         .stateIn(
@@ -1414,12 +1415,13 @@ class PosViewModel(
         }
     }
 
-    fun adminAddMainCashierEmail(email: String) {
+    fun adminAddMainCashierEmail(email: String, onSuccess: () -> Unit = {}) {
         val repo = adminRepository ?: return
         viewModelScope.launch {
             _isBusy.value = true
             repo.adminAddMainCashierMember(email)
                 .onSuccess {
+                    onSuccess()
                     _statusMessage.value = "Gmail '$email' ditambahkan ke Kasir Utama Multi-Device."
                 }
                 .onFailure { err ->
